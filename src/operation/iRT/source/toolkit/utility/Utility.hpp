@@ -1382,7 +1382,15 @@ class Utility
 
     PlanarRect new_rect = getEnlargedRect(real_rect, 1);
     if (!RTUTIL.hasRegularRect(new_rect, border)) {
-      RTLOG.error(Loc::current(), "This shape is outside the border!");
+      // Clamp out-of-border shapes (e.g., die-edge/macro DRC markers or patches) to the nearest
+      // boundary GCell instead of aborting, fixing upstream crashes on ispd18_test4/test5.
+      int32_t clamped_ll_x = std::clamp(real_rect.get_ll_x(), min_x, max_x);
+      int32_t clamped_ur_x = std::clamp(real_rect.get_ur_x(), min_x, max_x);
+      int32_t clamped_ll_y = std::clamp(real_rect.get_ll_y(), min_y, max_y);
+      int32_t clamped_ur_y = std::clamp(real_rect.get_ur_y(), min_y, max_y);
+      PlanarRect clamped(std::min(clamped_ll_x, clamped_ur_x), std::min(clamped_ll_y, clamped_ur_y),
+                         std::max(clamped_ll_x, clamped_ur_x), std::max(clamped_ll_y, clamped_ur_y));
+      new_rect = getEnlargedRect(clamped, 1);
     }
     new_rect = getRegularRect(new_rect, border);
     return getOpenGCellGridRect(new_rect, gcell_axis);
