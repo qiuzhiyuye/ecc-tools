@@ -240,6 +240,10 @@ class GRMazeCostContext
   std::vector<double> reference_length_um_list_;
 };
 
+double timingAdjustedEdgeWireCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& id,
+                                  double amount = 1.0);
+double edgeCostForVia(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& edge_id, double amount = 1.0);
+double computeNetTreeTimingRCCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree);
 double edgeCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& edge_id, double amount = 1.0);
 double viaCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const PlanarCoord& coord, int32_t below_layer_idx);
 bool isCoordLayerOccupiedByWires(const GRTree& tree, const PlanarCoord& coord, int32_t layer_idx);

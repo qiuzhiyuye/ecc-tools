@@ -758,7 +758,7 @@ void computeNodeDP(const GRNet& net, const GRGridGraph& grid, const GRParams& pa
       if (!grid.hasUsableSupply(edge))
         continue;
       const double cost = params.refinement ? refinedEdgeCost(grid, net, params, edge, params.via_demand, GRAPSearchUse::Via)
-                                           : edgeCost(grid, net, params, edge, params.via_demand);
+                                           : edgeCostForVia(grid, net, params, edge, params.via_demand);
       if (cost >= GRParams::kInf) {
         projection.is_inf = true;
         break;

@@ -244,9 +244,12 @@ double refinedEdgeCost(const GRGridGraph& grid, const GRNet& net, const GRParams
     dependencies->read(edge_id.x, edge_id.y, edge_id.layer_idx);
   }
   const double feedback = params.refinement->hotspot_search ? amount * params.refinement->hotspot_search->price(edge_id.layer_idx, edge_id.x, edge_id.y) : 0.0;
+  const double base_wire = (use == GRAPSearchUse::Wire && params.timing_rc != nullptr)
+                               ? timingAdjustedEdgeWireCost(grid, net, params, edge_id, amount)
+                               : amount * params.unit_wire_cost;
   if (net.isExempt(edge_id)) {
     const double ap = params.refinement->ap_search ? params.refinement->ap_search->increment(edge_id, amount, true, use) : 0.0;
-    return amount * params.unit_wire_cost + params.cost_weight * (ap + feedback);
+    return base_wire + params.cost_weight * (ap + feedback);
   }
   const GRWireEdge& edge = grid.getWireEdge(edge_id);
   const double usable_supply = edge.getUsableSupply();
@@ -256,7 +259,7 @@ double refinedEdgeCost(const GRGridGraph& grid, const GRNet& net, const GRParams
   const double ap = params.refinement->ap_search ? params.refinement->ap_search->increment(edge_id, amount, false, use) : 0.0;
   const double demand = params.refinement->search_demand ? params.refinement->search_demand->get(edge_id, edge.getDemand()) : edge.getDemand();
   const double native = congestionCost(params, usable_supply, demand, amount);
-  return amount * (params.unit_wire_cost + params.cost_weight * native) + params.cost_weight * (ap + feedback);
+  return base_wire + amount * params.cost_weight * native + params.cost_weight * (ap + feedback);
 }
 
 template <bool record_reads>
@@ -1801,6 +1804,9 @@ void GRRefiner::smoothCongestion()
       GRRiskFootprint best_footprint;
       GRRiskChange best_change;
       int64_t best_wire = current_wire_[i];
+      const double cur_timing_rc = computeNetTreeTimingRCCost(grid_, net, params_, net.get_tree());
+      const bool is_timing_net = (cur_timing_rc > 0.0);
+      double best_timing_rc = cur_timing_rc;
       bool found = false;
       bool restricted_failure = false;
       for (int generation = 0; generation < 2; ++generation) {
@@ -1826,6 +1832,15 @@ void GRRefiner::smoothCongestion()
           if (delta.overflow > GRParams::kEpsilon || delta.total() >= -GRParams::kEpsilon) {
             continue;
           }
+          double cand_timing_rc = 0.0;
+          if (is_timing_net) {
+            cand_timing_rc = computeNetTreeTimingRCCost(grid_, net, params_, candidate.tree);
+            // Protect timing-critical nets from being demoted/detoured by cosmetic congestion smoothing
+            // when no actual routing overflow is being resolved.
+            if (delta.overflow >= -GRParams::kEpsilon && cand_timing_rc > cur_timing_rc * (1.0 + 1e-6)) {
+              continue;
+            }
+          }
           if (guided
               && (wire > reference_wire || delta.native > reference_native + GRParams::kEpsilon || delta.overflow > reference_overflow + GRParams::kEpsilon)) {
             continue;
@@ -1843,12 +1858,19 @@ void GRRefiner::smoothCongestion()
             restricted_failure = true;
             continue;
           }
-          if (!found || delta.total() < best_change.total() || (delta.total() == best_change.total() && wire < best_wire)) {
+          const bool better_cand = !found
+                                   || (is_timing_net && cand_timing_rc < best_timing_rc * (1.0 - 1e-6)
+                                       && delta.overflow <= best_change.overflow + GRParams::kEpsilon)
+                                   || ((!is_timing_net || cand_timing_rc <= best_timing_rc * (1.0 + 1e-6))
+                                       && (delta.total() < best_change.total()
+                                           || (delta.total() == best_change.total() && wire < best_wire)));
+          if (better_cand) {
             found = true;
             best = std::move(candidate.tree);
             best_footprint = std::move(candidate.footprint);
             best_change = std::move(delta);
             best_wire = wire;
+            best_timing_rc = cand_timing_rc;
           }
         }
       }
@@ -2407,6 +2429,17 @@ WorstProposal GRRefiner::evaluateTarget(size_t i, WorkerScratch& worker, const G
                                        [&](const auto& entry) { return grTreeConnected(nets_[entry.first].get_pin_list(), entry.second.tree); });
     if (!connected || (!direct && !finiteTrial(trial, worker.demand))) {
       return false;
+    }
+    if (params_.timing_rc != nullptr) {
+      for (const auto& [m_idx, member] : trial.members) {
+        const double cur_rc = computeNetTreeTimingRCCost(grid_, nets_[m_idx], params_, nets_[m_idx].get_tree());
+        if (cur_rc > 0.0) {
+          const double cand_rc = computeNetTreeTimingRCCost(grid_, nets_[m_idx], params_, member.tree);
+          if (cand_rc > cur_rc * (1.0 + 1e-6)) {
+            return false;
+          }
+        }
+      }
     }
     if (best.members.empty() || std::tuple{wire.score(), wire.net_gain} > std::tuple{best.wire.score(), best.wire.net_gain}) {
       best.members.clear();

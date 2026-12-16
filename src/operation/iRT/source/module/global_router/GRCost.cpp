@@ -259,8 +259,8 @@ double GRMazeCostContext::getTreeCost(const GRGridGraph& grid, const GRNet& net,
   return addCost(treeCost(grid, net, params, tree), length_cost);
 }
 
-static double timingAdjustedEdgeWireCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& id,
-                                         double amount)
+double timingAdjustedEdgeWireCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& id,
+                                  double amount)
 {
   const double base_wire = amount * params.unit_wire_cost;
   if (params.timing_rc == nullptr || !params.timing_rc->ready) {
@@ -299,6 +299,67 @@ static double ordinaryEdgeCost(const GRGridGraph& grid, const GRParams& params, 
     return GRParams::kInf;
   const double demand = getEffectiveDemand(grid, id, edge.getDemand(), params);
   return amount * (params.unit_wire_cost + params.cost_weight * (congestionCost(params, supply, demand, amount) + edge.history_cost));
+}
+
+double edgeCostForVia(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& edge_id, double amount)
+{
+  if (params.refinement)
+    return refinedEdgeCost(grid, net, params, edge_id, amount, GRAPSearchUse::Via);
+  if (edge_id.layer_idx < grid.getBottomLayerIdx() || edge_id.layer_idx > grid.getTopLayerIdx()) {
+    return GRParams::kInf;
+  }
+  if (!grid.hasWireEdge(edge_id)) {
+    return GRParams::kInf;
+  }
+  if (net.isExempt(edge_id)) {
+    return amount * params.unit_wire_cost;
+  }
+  return ordinaryEdgeCost(grid, params, edge_id, amount);
+}
+
+double computeNetTreeTimingRCCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRTree& tree)
+{
+  if (params.timing_rc == nullptr || !params.timing_rc->ready) {
+    return 0.0;
+  }
+  const int32_t net_idx = net.get_origin_net()->get_net_idx();
+  const auto it = params.timing_rc->net_data_map.find(net_idx);
+  if (it == params.timing_rc->net_data_map.end()) {
+    return 0.0;
+  }
+  const auto& nd = it->second;
+  const double gr = (std::isfinite(nd.sr_driver_gr) && nd.sr_driver_gr > 0.0) ? nd.sr_driver_gr : 0.0;
+  const double gc = (std::isfinite(nd.sr_driver_gc) && nd.sr_driver_gc > 0.0) ? nd.sr_driver_gc : 0.0;
+  if (gr <= 0.0 && gc <= 0.0) {
+    return 0.0;
+  }
+  double total_rc = 0.0;
+  const auto& layer_rc = params.timing_rc->layer_rc;
+  const double r0 = params.timing_rc->r0_ohm_per_um;
+  const double c0 = params.timing_rc->c0_pf_per_um;
+  for (const GRWireSegment& wire : tree.wire_list) {
+    const int32_t l = wire.first.get_layer_idx();
+    if (l != wire.second.get_layer_idx()) {
+      continue;
+    }
+    double len_um = 0.0;
+    if (params.maze_cost_ctx != nullptr) {
+      len_um = params.maze_cost_ctx->getWireLength(wire.first, wire.second);
+    } else {
+      len_um = static_cast<double>(std::abs(wire.first.get_x() - wire.second.get_x()) + std::abs(wire.first.get_y() - wire.second.get_y()));
+    }
+    if (len_um <= 0.0) {
+      continue;
+    }
+    double rl = r0;
+    double cl = c0;
+    if (l >= 0 && static_cast<size_t>(l) < layer_rc.size() && layer_rc[static_cast<size_t>(l)].first > 0.0) {
+      rl = layer_rc[static_cast<size_t>(l)].first;
+      cl = layer_rc[static_cast<size_t>(l)].second;
+    }
+    total_rc += len_um * (gr * rl + gc * cl);
+  }
+  return total_rc;
 }
 
 double edgeCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& edge_id, double amount)
@@ -373,7 +434,7 @@ double viaCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params
         continue;
       }
       double one_edge_cost = params.refinement ? refinedEdgeCost(grid, net, params, edge_id, params.via_demand, GRAPSearchUse::Via)
-                                               : edgeCost(grid, net, params, edge_id, params.via_demand);
+                                               : edgeCostForVia(grid, net, params, edge_id, params.via_demand);
       if (one_edge_cost >= GRParams::kInf) {
         return GRParams::kInf;
       }
