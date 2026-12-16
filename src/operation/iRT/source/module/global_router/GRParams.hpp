@@ -22,9 +22,13 @@ namespace irt {
 
 class GRBasePlanarPrices;
 class GRDemandOverride;
+class GRMazeCostContext;
 class GRReadRecorder;
 struct GRRefinementCosts;
 class GRSupplyTrial;
+namespace timing_rc {
+struct TimingRCContext;
+}
 
 struct GRParams
 {
@@ -81,6 +85,9 @@ struct GRParams
   const GRDemandOverride* demand_override = nullptr;
   GRReadRecorder* read_recorder = nullptr;
   const GRBasePlanarPrices* base_planar_prices = nullptr;
+  // Borrowed timing-driven RC gradient context (Module 1: S1/S2/S3).
+  const timing_rc::TimingRCContext* timing_rc = nullptr;
+  const GRMazeCostContext* maze_cost_ctx = nullptr;
 };
 
 }  // namespace irt

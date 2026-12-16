@@ -359,6 +359,8 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   params_.enable_layer_balance = false;
   params_.trial_usage_prior = nullptr;
   params_.trial_prior_remaining_ratio = 0.0;
+  params_.timing_rc = nullptr;
+  params_.maze_cost_ctx = nullptr;
   supply_trial_.clear();
 
   Monitor monitor;
@@ -368,6 +370,53 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
 
   analyzeSupply();
   initNetList();
+
+  // Module 1: Build timing-driven RC gradient context (S1/S2/S3) when enabled.
+  auto collectGRTreeSegments = [&]() {
+    std::map<int32_t, std::vector<Segment<LayerCoord>>> seg_map;
+    const auto& ctx = RTDM.getDatabase().get_timing_rc_context();
+    for (const GRNet& gr_net : net_list_) {
+      const int32_t nidx = gr_net.get_origin_net()->get_net_idx();
+      if (!ctx.net_data_map.contains(nidx)) {
+        continue;
+      }
+      const GRTree& tr = gr_net.get_tree();
+      auto& out = seg_map[nidx];
+      out.reserve(tr.wire_list.size() + tr.via_list.size());
+      for (const auto& w : tr.wire_list) {
+        out.emplace_back(w.first, w.second);
+      }
+      for (const auto& v : tr.via_list) {
+        for (int32_t l = v.bottom_layer_idx; l < v.top_layer_idx; ++l) {
+          out.emplace_back(LayerCoord(v.coord, l), LayerCoord(v.coord, l + 1));
+        }
+      }
+    }
+    return seg_map;
+  };
+
+  const Config& rt_cfg = RTDM.getConfig();
+  if (rt_cfg.enable_timing_rc_gr != 0) {
+    auto& ctx = RTDM.getDatabase().get_timing_rc_context();
+    ctx = RTI.buildTimingRCContext(RTI.buildTimingRCConfig(), rt_cfg.timing_rc_driver_rd != 0);
+    if (ctx.ready) {
+      params_.timing_rc = &ctx;
+      params_.maze_cost_ctx = &maze_cost_context_;
+      if (ctx.config.sr_priority) {
+        std::stable_sort(net_list_.begin(), net_list_.end(), [&](const GRNet& a, const GRNet& b) {
+          if (a.isClock() != b.isClock()) {
+            return a.isClock();
+          }
+          const auto ita = ctx.net_data_map.find(a.get_origin_net()->get_net_idx());
+          const auto itb = ctx.net_data_map.find(b.get_origin_net()->get_net_idx());
+          const double wa = (ita != ctx.net_data_map.end()) ? ita->second.total_weight : 0.0;
+          const double wb = (itb != ctx.net_data_map.end()) ? itb->second.total_weight : 0.0;
+          return wa > wb;
+        });
+        RTLOG.info(Loc::current(), "TimingRC GR priority sort applied to ", net_list_.size(), " nets.");
+      }
+    }
+  }
   if (!resume_refinement) {
     trialRouteReserveSupply();
   }
@@ -387,6 +436,9 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     params_.trial_usage_prior = nullptr;
     params_.trial_prior_remaining_ratio = 0.0;
     reportDetourStat("GR pattern");
+    if (params_.timing_rc != nullptr && params_.timing_rc->ready && params_.timing_rc->config.sr_refresh) {
+      RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(), /*coords_in_gcell=*/true, params_.timing_rc->config.ema_mu);
+    }
     if (ecc::replay::enabled()) {
       captureReplay("patternRoute");
     }
@@ -396,6 +448,9 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     reportDetourStat("GR maze failed");
     mazeRerouteOverflowNets();
     reportDetourStat("GR maze overflow");
+    if (params_.timing_rc != nullptr && params_.timing_rc->ready && params_.timing_rc->config.sr_refresh) {
+      RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(), /*coords_in_gcell=*/true, params_.timing_rc->config.ema_mu);
+    }
     fallbackRoute();
     reportDetourStat("GR fallback");
     cleanupDetourNets();
@@ -417,6 +472,11 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   reportAndCheckRoutingOverflow();
   RTDM.getDatabase().get_net_global_result_map().clear();
   uploadGRResult();
+  if (params_.timing_rc != nullptr && params_.timing_rc->ready
+      && (params_.timing_rc->config.sr_refresh || params_.timing_rc->config.dr_refresh)) {
+    RTI.refreshTimingRCContextFromSegments(RTDM.getDatabase().get_net_global_result_map(), /*coords_in_gcell=*/true,
+                                           params_.timing_rc->config.ema_mu);
+  }
   RTDM.rebuildGlobalResultRTree();
   if (ecc::replay::enabled()) {
     captureReplay("global_route_complete");

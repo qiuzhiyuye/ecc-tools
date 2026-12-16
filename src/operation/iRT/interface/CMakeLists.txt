@@ -11,9 +11,12 @@ add_library(irt_interface
 )
 
 target_link_libraries(irt_interface
+    PUBLIC
+    irt_timing_rc
     PRIVATE
     irt_source
     idrc_interface
+    ista_interface
     ecc_feature
     idm
 )

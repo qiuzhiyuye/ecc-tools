@@ -20,8 +20,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../../database/interaction/RT_DRC/ids.hpp"
@@ -65,6 +67,10 @@ class EXTLayerRect;
 class TAPanel;
 class PlanarCoord;
 enum class MacroPinEdge;
+namespace timing_rc {
+struct TimingRCConfig;
+struct TimingRCContext;
+}  // namespace timing_rc
 }  // namespace irt
 
 namespace ecc_feature {
@@ -166,6 +172,14 @@ class RTInterface
                                         std::vector<ids::Shape>& ids_env_shape_list);
   void appendIDSShapes(int32_t net_idx, Segment<LayerCoord>& segment, std::vector<ids::Shape>& shape_list);
   ids::Shape getIDSShape(int32_t net_idx, LayerRect layer_rect, bool is_routing);
+#endif
+
+#if 1  // TimingRC (iSTA + Tech LEF RC Bridge)
+  std::optional<std::pair<double, double>> getLayerWireUnitRC(int32_t layer_idx);
+  timing_rc::TimingRCConfig buildTimingRCConfig() const;
+  timing_rc::TimingRCContext buildTimingRCContext(const timing_rc::TimingRCConfig& rc_config, bool include_driver_rd = true);
+  void refreshTimingRCContextFromSegments(const std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_segments,
+                                          bool coords_in_gcell, double ema_mu);
 #endif
 
 #endif

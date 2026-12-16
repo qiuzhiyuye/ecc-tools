@@ -31,6 +31,7 @@
 #include "RoutingLayer.hpp"
 #include "Row.hpp"
 #include "Summary.hpp"
+#include "TimingRCGradient.hpp"
 #include "Utility.hpp"
 #include "ViaMaster.hpp"
 #include "Violation.hpp"
@@ -99,6 +100,8 @@ class Database
   GlobalResultRTree& get_global_result_rtree() { return _global_result_rtree; }
   ViolationRTree& get_violation_rtree() { return _violation_rtree; }
   Summary& get_summary() { return _summary; }
+  timing_rc::TimingRCContext& get_timing_rc_context() { return _timing_rc_context; }
+  const timing_rc::TimingRCContext& get_timing_rc_context() const { return _timing_rc_context; }
   // setter
   void set_design_name(const std::string& design_name) { _design_name = design_name; }
   void set_lef_file_path_list(const std::vector<std::string>& lef_file_path_list) { _lef_file_path_list = lef_file_path_list; }
@@ -149,6 +152,7 @@ class Database
   GlobalResultRTree _global_result_rtree;
   ViolationRTree _violation_rtree;
   Summary _summary;
+  timing_rc::TimingRCContext _timing_rc_context;
 };
 
 }  // namespace irt

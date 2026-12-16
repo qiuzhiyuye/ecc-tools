@@ -29,6 +29,7 @@
 #include "Logger.hpp"
 #include "Net.hpp"
 #include "Pin.hpp"
+#include "TimingRCGradient.hpp"
 #include "refinement/GRRefinement.hpp"
 
 namespace irt {
@@ -258,6 +259,38 @@ double GRMazeCostContext::getTreeCost(const GRGridGraph& grid, const GRNet& net,
   return addCost(treeCost(grid, net, params, tree), length_cost);
 }
 
+static double timingAdjustedEdgeWireCost(const GRGridGraph& grid, const GRNet& net, const GRParams& params, const GRWireEdgeId& id,
+                                         double amount)
+{
+  const double base_wire = amount * params.unit_wire_cost;
+  if (params.timing_rc == nullptr || !params.timing_rc->ready) {
+    return base_wire;
+  }
+  const int32_t net_idx = net.get_origin_net()->get_net_idx();
+  const auto it = params.timing_rc->net_data_map.find(net_idx);
+  if (it == params.timing_rc->net_data_map.end()) {
+    return base_wire;
+  }
+  if (id.layer_idx < 0 || static_cast<size_t>(id.layer_idx) >= params.timing_rc->layer_rc.size()) {
+    return base_wire;
+  }
+  const auto [r_l, c_l] = params.timing_rc->layer_rc[static_cast<size_t>(id.layer_idx)];
+  double length_um = 1.0;
+  if (params.maze_cost_ctx != nullptr) {
+    const bool is_h = grid.isHorizontalLayer(id.layer_idx);
+    const PlanarCoord p1(id.x, id.y);
+    const PlanarCoord p2(is_h ? std::min(id.x + 1, grid.getXSize() - 1) : id.x,
+                         is_h ? id.y : std::min(id.y + 1, grid.getYSize() - 1));
+    length_um = std::max(1e-6, params.maze_cost_ctx->getWireLength(p1, p2));
+  }
+  const auto& nd = it->second;
+  const auto& cfg = params.timing_rc->config;
+  return timing_rc::computeSpaceRouterWireCost(base_wire, length_um * amount, r_l, c_l,
+                                               params.timing_rc->r0_ohm_per_um, params.timing_rc->c0_pf_per_um,
+                                               nd.sr_driver_gr, nd.sr_driver_gc, cfg.gamma, cfg.eq27_wire_cost,
+                                               nd.power_gc_direct);
+}
+
 static double ordinaryEdgeCost(const GRGridGraph& grid, const GRParams& params, const GRWireEdgeId& id, double amount)
 {
   const auto& edge = grid.getWireEdge(id);
@@ -279,9 +312,14 @@ double edgeCost(const GRGridGraph& grid, const GRNet& net, const GRParams& param
     return GRParams::kInf;
   }
   if (net.isExempt(edge_id)) {
-    return amount * params.unit_wire_cost;
+    return timingAdjustedEdgeWireCost(grid, net, params, edge_id, amount);
   }
-  return ordinaryEdgeCost(grid, params, edge_id, amount);
+  const double base_cost = ordinaryEdgeCost(grid, params, edge_id, amount);
+  if (base_cost >= GRParams::kInf || params.timing_rc == nullptr || !params.timing_rc->ready) {
+    return base_cost;
+  }
+  const double wire_with_rc = timingAdjustedEdgeWireCost(grid, net, params, edge_id, amount);
+  return addCost(base_cost - amount * params.unit_wire_cost, wire_with_rc);
 }
 
 double congestionCost(const GRParams& params, double supply, double demand, double amount)
@@ -559,6 +597,10 @@ void GRBasePlanarPrices::refresh(const GRWireEdgeId& edge)
 
 bool GRBasePlanarPrices::lookup(const GRNet& net, const GRParams& params, int32_t x, int32_t y, bool horizontal, double& price) const
 {
+  if (params.timing_rc != nullptr && params.timing_rc->ready
+      && params.timing_rc->net_data_map.contains(net.get_origin_net()->get_net_idx())) {
+    return false;
+  }
   if (x < 0 || y < 0 || x >= grid_.getXSize() || y >= grid_.getYSize())
     return false;
   const auto& layers = layers_[horizontal];

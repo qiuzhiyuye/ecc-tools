@@ -34,6 +34,46 @@ TclInitRT::TclInitRT(const char* cmd_name) : TclCmd(cmd_name)
   _config_list.push_back(std::make_pair("-top_routing_layer", ValueType::kString));
   // int32_t output_inter_result;           // optional
   _config_list.push_back(std::make_pair("-output_inter_result", ValueType::kInt));
+  // Master's Thesis Unified Engine: Timing-Driven GR (S1/S2/S3) + DR Cost/Adaptive Params + GR/DR Fusion
+  _config_list.push_back(std::make_pair("-enable_timing", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-gr_only", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-enable_power", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-enable_dr_final_opt", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-enable_dr_auto_box_size", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-dr_box_size", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-enable_dr_typed_feedback", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-dr_typed_route_step_ratio", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-dr_typed_route_cap_ratio", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-dr_typed_repair_step_ratio", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-dr_typed_repair_cap_ratio", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-dr_typed_min_obs", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_preset", ValueType::kString));
+  _config_list.push_back(std::make_pair("-enable_timing_rc_gr", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_gamma", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_tau_ns", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_alpha", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_beta_scale", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_power_weight", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_eq27", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_negative_only", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_apply_la", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_apply_sr", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_sr_priority", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_driver_rd", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_tau_gate_ns", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_tau_broad_ns", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_broad_weight", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_slew_adjoint", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_cell_slew_scale", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_ema_mu", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_sr_refresh", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_apply_dr", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_gamma_scale", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_eq27", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_priority", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_refresh", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_step_cap", ValueType::kDouble));
+  _config_list.push_back(std::make_pair("-timing_rc_dr_anneal", ValueType::kDouble));
 
   TclUtil::addOption(this, _config_list);
 }
