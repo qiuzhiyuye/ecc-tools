@@ -41,6 +41,8 @@ TclInitRT::TclInitRT(const char* cmd_name) : TclCmd(cmd_name)
   _config_list.push_back(std::make_pair("-enable_dr_final_opt", ValueType::kInt));
   _config_list.push_back(std::make_pair("-enable_dr_auto_box_size", ValueType::kInt));
   _config_list.push_back(std::make_pair("-dr_box_size", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-dr_max_iters", ValueType::kInt));
+  _config_list.push_back(std::make_pair("-dr_skip_post_refine", ValueType::kInt));
   _config_list.push_back(std::make_pair("-enable_dr_typed_feedback", ValueType::kInt));
   _config_list.push_back(std::make_pair("-dr_typed_route_step_ratio", ValueType::kDouble));
   _config_list.push_back(std::make_pair("-dr_typed_route_cap_ratio", ValueType::kDouble));

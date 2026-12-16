@@ -1280,6 +1280,8 @@ void RTInterface::wrapConfig(std::map<std::string, std::any>& config_map)
   cfg.enable_dr_final_opt = RTUTIL.getConfigValue<int32_t>(config_map, "-enable_dr_final_opt", cfg.enable_dr_final_opt);
   cfg.enable_dr_auto_box_size = RTUTIL.getConfigValue<int32_t>(config_map, "-enable_dr_auto_box_size", cfg.enable_dr_auto_box_size);
   cfg.dr_box_size = RTUTIL.getConfigValue<int32_t>(config_map, "-dr_box_size", cfg.dr_box_size);
+  cfg.dr_max_iters = RTUTIL.getConfigValue<int32_t>(config_map, "-dr_max_iters", cfg.dr_max_iters);
+  cfg.dr_skip_post_refine = RTUTIL.getConfigValue<int32_t>(config_map, "-dr_skip_post_refine", cfg.dr_skip_post_refine);
   cfg.enable_dr_typed_feedback = RTUTIL.getConfigValue<int32_t>(config_map, "-enable_dr_typed_feedback", cfg.enable_dr_typed_feedback);
   cfg.dr_typed_route_step_ratio = RTUTIL.getConfigValue<double>(config_map, "-dr_typed_route_step_ratio", cfg.dr_typed_route_step_ratio);
   cfg.dr_typed_route_cap_ratio = RTUTIL.getConfigValue<double>(config_map, "-dr_typed_route_cap_ratio", cfg.dr_typed_route_cap_ratio);
@@ -3710,6 +3712,365 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
     timing_rc::blendTimingRCContext(prev, ctx, ema_mu);
   }
   RTLOG.info(Loc::current(), "TimingRC S3 online refresh: updated ", refreshed_nets, " nets (ema_mu=", ema_mu, ").");
+}
+
+void RTInterface::exportGlobalRouteOutputs()
+{
+  Monitor monitor;
+  const Config& cfg = RTDM.getConfig();
+  Database& db = RTDM.getDatabase();
+  auto& rt_net_list = db.get_net_list();
+  auto& gr_map = db.get_net_global_result_map();
+  auto& routing_layers = db.get_routing_layer_list();
+  auto& gcell_map = db.get_gcell_map();
+  if (rt_net_list.empty() || routing_layers.empty() || gcell_map.get_x_size() <= 0 || gcell_map.get_y_size() <= 0) {
+    return;
+  }
+
+  const int32_t micron_dbu = std::max<int32_t>(1, db.get_micron_dbu());
+  const int32_t gx_max = gcell_map.get_x_size() - 1;
+  const int32_t gy_max = gcell_map.get_y_size() - 1;
+
+  // Query per-layer Tech LEF wire RC (ohm/um, pF/um); compute fallback average RC.
+  std::vector<std::pair<double, double>> layer_rc(routing_layers.size(), {0.0, 0.0});
+  for (int32_t l = 0; l < static_cast<int32_t>(routing_layers.size()); ++l) {
+    if (auto rc = getLayerWireUnitRC(l); rc && rc->first > 0.0 && rc->second > 0.0) {
+      layer_rc[static_cast<size_t>(l)] = *rc;
+    }
+  }
+  auto [r0, c0] = timing_rc::computeAverageLayerRC(layer_rc, cfg.bottom_routing_layer_idx, cfg.top_routing_layer_idx);
+  if (r0 <= 0.0 || !std::isfinite(r0)) {
+    r0 = 1.0;
+  }
+  if (c0 <= 0.0 || !std::isfinite(c0)) {
+    c0 = 0.00015;
+  }
+  const double default_via_r_ohm = 2.0;
+
+  auto escapeSpefName = [](const std::string& raw) -> std::string {
+    std::string out;
+    out.reserve(raw.size() + 8);
+    for (char ch : raw) {
+      if (ch == '\\' || ch == ':' || ch == '.' || ch == '$' || ch == '[' || ch == ']' || ch == ' ' || ch == '*' || ch == '(' || ch == ')' || ch == '|'
+          || ch == '<' || ch == '>' || ch == '{' || ch == '}') {
+        out.push_back('\\');
+      }
+      out.push_back(ch);
+    }
+    return out;
+  };
+
+  // Build *NAME_MAP table for compact, unambiguous IEEE-1481 SPEF binding in iSTA.
+  std::unordered_map<std::string, uint32_t> name_to_id;
+  std::vector<std::string> id_to_escaped;
+  name_to_id.reserve(rt_net_list.size() * 2);
+  id_to_escaped.reserve(rt_net_list.size() * 2);
+  auto internName = [&](const std::string& raw) -> uint32_t {
+    auto [it, inserted] = name_to_id.emplace(raw, static_cast<uint32_t>(id_to_escaped.size() + 1));
+    if (inserted) {
+      id_to_escaped.push_back(escapeSpefName(raw));
+    }
+    return it->second;
+  };
+
+  for (Net& net : rt_net_list) {
+    if (net.get_pin_list().size() < 2) {
+      continue;
+    }
+    internName(net.get_net_name());
+    for (Pin& pin : net.get_pin_list()) {
+      if (pin.get_inst_name().empty()) {
+        internName(pin.get_pin_name());
+      } else {
+        internName(pin.get_inst_name());
+      }
+    }
+  }
+
+  const std::string design_name = (dmInst->get_idb_design() != nullptr && !dmInst->get_idb_design()->get_design_name().empty())
+                                      ? dmInst->get_idb_design()->get_design_name()
+                                      : "design";
+  const std::string spef_path = cfg.temp_directory_path + "gr_routed.spef";
+  std::ofstream spef(spef_path, std::ios::out | std::ios::trunc);
+  if (!spef.is_open()) {
+    RTLOG.warn(Loc::current(), "exportGlobalRouteOutputs: failed to open ", spef_path);
+    return;
+  }
+
+  spef << "*SPEF \"IEEE 1481-1999\"\n"
+       << "*DESIGN \"" << design_name << "\"\n"
+       << "*DATE \"2026\"\n"
+       << "*VENDOR \"ecc-tools\"\n"
+       << "*PROGRAM \"iRT-GR\"\n"
+       << "*VERSION \"1.0\"\n"
+       << "*DESIGN_FLOW \"NETLIST_TYPE_VERILOG\"\n"
+       << "*DIVIDER /\n"
+       << "*DELIMITER :\n"
+       << "*BUS_DELIMITER [ ]\n"
+       << "*T_UNIT 1 NS\n"
+       << "*C_UNIT 1 PF\n"
+       << "*R_UNIT 1 OHM\n"
+       << "*L_UNIT 1 HENRY\n"
+       << "*NAME_MAP\n";
+  for (size_t i = 0; i < id_to_escaped.size(); ++i) {
+    spef << "*" << (i + 1) << " " << id_to_escaped[i] << "\n";
+  }
+  spef << "\n";
+
+  auto gcellMid = [&](int32_t gx, int32_t gy) -> PlanarCoord {
+    return gcell_map[std::clamp(gx, 0, gx_max)][std::clamp(gy, 0, gy_max)].getMidPoint();
+  };
+
+  size_t spef_nets_written = 0;
+  double total_c_pf = 0.0;
+  double total_r_ohm = 0.0;
+  char num_buf[64];
+
+  for (Net& net : rt_net_list) {
+    auto& pins = net.get_pin_list();
+    if (pins.size() < 2) {
+      continue;
+    }
+    const uint32_t net_id = internName(net.get_net_name());
+    std::map<LayerCoord, int32_t, CmpLayerCoordByXASC> coord_to_nid;
+    std::vector<LayerCoord> nid_to_coord;
+    auto getNid = [&](const LayerCoord& c) -> int32_t {
+      auto [it, ins] = coord_to_nid.emplace(c, static_cast<int32_t>(nid_to_coord.size() + 1));
+      if (ins) {
+        nid_to_coord.push_back(c);
+      }
+      return it->second;
+    };
+
+    struct SpefPin
+    {
+      std::string token;
+      bool is_port;
+      char dir;
+      LayerCoord grid_coord;
+      PlanarCoord real_coord;
+      int32_t nid;
+    };
+    std::vector<SpefPin> spef_pins;
+    spef_pins.reserve(pins.size());
+    for (Pin& pin : pins) {
+      const bool is_port = pin.get_inst_name().empty();
+      std::string tok;
+      if (is_port) {
+        tok = "*" + std::to_string(internName(pin.get_pin_name()));
+      } else {
+        tok = "*" + std::to_string(internName(pin.get_inst_name())) + ":" + escapeSpefName(pin.get_local_pin_name());
+      }
+      const LayerCoord gc = pin.get_access_point().getGridLayerCoord();
+      const PlanarCoord rc = pin.get_access_point().getRealLayerCoord().get_planar_coord();
+      spef_pins.push_back({std::move(tok), is_port, pin.get_is_driven() ? 'O' : 'I', gc, rc, 0});
+    }
+
+    struct ResEdge
+    {
+      int32_t u;
+      int32_t v;
+      double r_ohm;
+      double c_pf;
+    };
+    std::vector<ResEdge> edges;
+    auto git = gr_map.find(net.get_net_idx());
+    const bool has_gr_segs = (git != gr_map.end() && !git->second.empty());
+
+    if (has_gr_segs) {
+      edges.reserve(git->second.size() + pins.size());
+      std::set<std::pair<int32_t, int32_t>> seen_uv;
+      for (const Segment<LayerCoord>& seg : git->second) {
+        const LayerCoord& a = seg.get_first();
+        const LayerCoord& b = seg.get_second();
+        int32_t u = getNid(a);
+        int32_t v = getNid(b);
+        if (u == v) {
+          continue;
+        }
+        auto ek = (u < v) ? std::make_pair(u, v) : std::make_pair(v, u);
+        if (!seen_uv.insert(ek).second) {
+          continue;
+        }
+        double r_ohm = 0.0;
+        double c_pf = 0.0;
+        if (a.get_layer_idx() == b.get_layer_idx()) {
+          const int32_t l = a.get_layer_idx();
+          const double len_um = static_cast<double>(RTUTIL.getManhattanDistance(gcellMid(a.get_x(), a.get_y()), gcellMid(b.get_x(), b.get_y())))
+                                / static_cast<double>(micron_dbu);
+          double rl = r0;
+          double cl = c0;
+          if (l >= 0 && static_cast<size_t>(l) < layer_rc.size() && layer_rc[static_cast<size_t>(l)].first > 0.0) {
+            rl = layer_rc[static_cast<size_t>(l)].first;
+            cl = layer_rc[static_cast<size_t>(l)].second;
+          }
+          r_ohm = std::max(1e-4, len_um * rl);
+          c_pf = len_um * cl;
+        } else {
+          r_ohm = std::max(1e-4, static_cast<double>(std::abs(a.get_layer_idx() - b.get_layer_idx())) * default_via_r_ohm);
+        }
+        edges.push_back({u, v, r_ohm, c_pf});
+      }
+      // Attach each pin to its exact GCell node if routed, else nearest routed node.
+      for (SpefPin& sp : spef_pins) {
+        if (auto it = coord_to_nid.find(sp.grid_coord); it != coord_to_nid.end()) {
+          sp.nid = it->second;
+        } else {
+          int32_t best_nid = 1;
+          int64_t best_d = std::numeric_limits<int64_t>::max();
+          for (size_t i = 0; i < nid_to_coord.size(); ++i) {
+            const LayerCoord& nc = nid_to_coord[i];
+            const int64_t d = static_cast<int64_t>(std::abs(nc.get_x() - sp.grid_coord.get_x())) * 100
+                              + static_cast<int64_t>(std::abs(nc.get_y() - sp.grid_coord.get_y())) * 100
+                              + static_cast<int64_t>(std::abs(nc.get_layer_idx() - sp.grid_coord.get_layer_idx()));
+            if (d < best_d) {
+              best_d = d;
+              best_nid = static_cast<int32_t>(i + 1);
+            }
+          }
+          sp.nid = best_nid;
+        }
+      }
+    } else {
+      // Local net (all pins in single GCell): connect pins using real Manhattan AP distances.
+      for (size_t i = 0; i < spef_pins.size(); ++i) {
+        spef_pins[i].nid = static_cast<int32_t>(i + 1);
+        nid_to_coord.push_back(spef_pins[i].grid_coord);
+      }
+      size_t root_idx = 0;
+      for (size_t i = 0; i < spef_pins.size(); ++i) {
+        if (spef_pins[i].dir == 'O') {
+          root_idx = i;
+          break;
+        }
+      }
+      const int32_t l_ref = std::clamp(cfg.bottom_routing_layer_idx, 0, static_cast<int32_t>(layer_rc.size()) - 1);
+      const double rl = (layer_rc[static_cast<size_t>(l_ref)].first > 0.0) ? layer_rc[static_cast<size_t>(l_ref)].first : r0;
+      const double cl = (layer_rc[static_cast<size_t>(l_ref)].second > 0.0) ? layer_rc[static_cast<size_t>(l_ref)].second : c0;
+      for (size_t i = 0; i < spef_pins.size(); ++i) {
+        if (i == root_idx) {
+          continue;
+        }
+        const double d_um = static_cast<double>(RTUTIL.getManhattanDistance(spef_pins[root_idx].real_coord, spef_pins[i].real_coord))
+                            / static_cast<double>(micron_dbu);
+        edges.push_back({spef_pins[root_idx].nid, spef_pins[i].nid, std::max(1e-4, d_um * rl), d_um * cl});
+      }
+    }
+
+    const int32_t n_nodes = static_cast<int32_t>(nid_to_coord.size());
+    if (n_nodes <= 0) {
+      continue;
+    }
+
+    // Ensure full single-component connectivity across all routed nodes via Union-Find.
+    std::vector<int32_t> parent(static_cast<size_t>(n_nodes + 1));
+    std::iota(parent.begin(), parent.end(), 0);
+    auto findRoot = [&](int32_t x) -> int32_t {
+      while (parent[static_cast<size_t>(x)] != x) {
+        parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+        x = parent[static_cast<size_t>(x)];
+      }
+      return x;
+    };
+    for (const ResEdge& e : edges) {
+      int32_t ru = findRoot(e.u);
+      int32_t rv = findRoot(e.v);
+      if (ru != rv) {
+        parent[static_cast<size_t>(ru)] = rv;
+      }
+    }
+    const int32_t anchor = spef_pins.front().nid;
+    const int32_t ra = findRoot(anchor);
+    for (int32_t nid = 1; nid <= n_nodes; ++nid) {
+      int32_t rn = findRoot(nid);
+      if (rn != ra) {
+        const LayerCoord& ca = nid_to_coord[static_cast<size_t>(anchor - 1)];
+        const LayerCoord& cn = nid_to_coord[static_cast<size_t>(nid - 1)];
+        const double d_um = static_cast<double>(RTUTIL.getManhattanDistance(gcellMid(ca.get_x(), ca.get_y()), gcellMid(cn.get_x(), cn.get_y())))
+                            / static_cast<double>(micron_dbu);
+        const double rb = std::max(0.01, d_um * r0);
+        edges.push_back({anchor, nid, rb, 0.0});
+        parent[static_cast<size_t>(rn)] = ra;
+      }
+    }
+
+    std::vector<double> node_cap(static_cast<size_t>(n_nodes + 1), 0.0);
+    double net_total_cap = 0.0;
+    for (const ResEdge& e : edges) {
+      if (e.c_pf > 0.0) {
+        node_cap[static_cast<size_t>(e.u)] += 0.5 * e.c_pf;
+        node_cap[static_cast<size_t>(e.v)] += 0.5 * e.c_pf;
+        net_total_cap += e.c_pf;
+      }
+      total_r_ohm += e.r_ohm;
+    }
+    total_c_pf += net_total_cap;
+
+    std::snprintf(num_buf, sizeof(num_buf), "%.6f", net_total_cap);
+    spef << "*D_NET *" << net_id << " " << num_buf << "\n*CONN\n";
+    for (const SpefPin& sp : spef_pins) {
+      spef << (sp.is_port ? "*P " : "*I ") << sp.token << " " << sp.dir << "\n";
+    }
+    spef << "*CAP\n";
+    uint32_t cap_idx = 1;
+    for (int32_t nid = 1; nid <= n_nodes; ++nid) {
+      const double cv = node_cap[static_cast<size_t>(nid)];
+      if (cv > 0.0) {
+        std::snprintf(num_buf, sizeof(num_buf), "%.6f", cv);
+        spef << cap_idx++ << " *" << net_id << ":" << nid << " " << num_buf << "\n";
+      }
+    }
+    spef << "*RES\n";
+    uint32_t res_idx = 1;
+    for (const ResEdge& e : edges) {
+      std::snprintf(num_buf, sizeof(num_buf), "%.6f", e.r_ohm);
+      spef << res_idx++ << " *" << net_id << ":" << e.u << " *" << net_id << ":" << e.v << " " << num_buf << "\n";
+    }
+    for (const SpefPin& sp : spef_pins) {
+      spef << res_idx++ << " " << sp.token << " *" << net_id << ":" << sp.nid << " 0.001000\n";
+    }
+    spef << "*END\n\n";
+    ++spef_nets_written;
+  }
+  spef.close();
+  RTLOG.info(Loc::current(), "Exported GR SPEF: nets=", spef_nets_written, ", total_C=", total_c_pf, " pF, total_R=", total_r_ohm,
+             " ohm -> ", spef_path, monitor.getStatsInfo());
+
+  // When running GR-only (e.g. ISPD 2025 Exp-1.1), also emit standard ISPD .guide file for cross-tool verification.
+  if (cfg.gr_only != 0) {
+    const std::string guide_path = cfg.temp_directory_path + "gr_routed.guide";
+    std::ofstream guide(guide_path, std::ios::out | std::ios::trunc);
+    if (guide.is_open()) {
+      auto& gcell_axis = db.get_gcell_axis();
+      size_t guide_nets = 0;
+      for (Net& net : rt_net_list) {
+        auto git = gr_map.find(net.get_net_idx());
+        if (git == gr_map.end() || git->second.empty()) {
+          continue;
+        }
+        guide << net.get_net_name() << "\n(\n";
+        for (const Segment<LayerCoord>& seg : git->second) {
+          const LayerCoord& a = seg.get_first();
+          const LayerCoord& b = seg.get_second();
+          const int32_t lx = std::clamp(std::min(a.get_x(), b.get_x()), 0, gx_max);
+          const int32_t ly = std::clamp(std::min(a.get_y(), b.get_y()), 0, gy_max);
+          const int32_t ux = std::clamp(std::max(a.get_x(), b.get_x()), 0, gx_max);
+          const int32_t uy = std::clamp(std::max(a.get_y(), b.get_y()), 0, gy_max);
+          const PlanarRect rect = RTUTIL.getRealRectByGCell(PlanarCoord(lx, ly), PlanarCoord(ux, uy), gcell_axis);
+          const int32_t l_lo = std::clamp(std::min(a.get_layer_idx(), b.get_layer_idx()), 0, static_cast<int32_t>(routing_layers.size()) - 1);
+          const int32_t l_hi = std::clamp(std::max(a.get_layer_idx(), b.get_layer_idx()), 0, static_cast<int32_t>(routing_layers.size()) - 1);
+          for (int32_t l = l_lo; l <= l_hi; ++l) {
+            guide << rect.get_ll_x() << " " << rect.get_ll_y() << " " << rect.get_ur_x() << " " << rect.get_ur_y() << " "
+                  << routing_layers[static_cast<size_t>(l)].get_layer_name() << "\n";
+          }
+        }
+        guide << ")\n";
+        ++guide_nets;
+      }
+      guide.close();
+      RTLOG.info(Loc::current(), "Exported GR guide: nets=", guide_nets, " -> ", guide_path);
+    }
+  }
 }
 
 #endif

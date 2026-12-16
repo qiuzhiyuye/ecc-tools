@@ -478,6 +478,9 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
                                            params_.timing_rc->config.ema_mu);
   }
   RTDM.rebuildGlobalResultRTree();
+  if (RTDM.getConfig().gr_only != 0 || RTDM.getConfig().enable_timing != 0) {
+    RTI.exportGlobalRouteOutputs();
+  }
   if (ecc::replay::enabled()) {
     captureReplay("global_route_complete");
   }

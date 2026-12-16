@@ -180,6 +180,7 @@ class RTInterface
   timing_rc::TimingRCContext buildTimingRCContext(const timing_rc::TimingRCConfig& rc_config, bool include_driver_rd = true);
   void refreshTimingRCContextFromSegments(const std::map<int32_t, std::vector<Segment<LayerCoord>>>& net_segments,
                                           bool coords_in_gcell, double ema_mu);
+  void exportGlobalRouteOutputs();
 #endif
 
 #endif

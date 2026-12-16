@@ -7583,7 +7583,10 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
     const int32_t early_handoff_repair_limit = getScaledRepairViolationLimit(active_net_num, 1500);
     DRAdaptiveWindowSchedule window_schedule;
     const int32_t log_count = static_cast<int32_t>(normal_params.size());
-    const int32_t max_active_iters = static_cast<int32_t>(normal_templates.size());
+    int32_t max_active_iters = static_cast<int32_t>(normal_templates.size());
+    if (RTDM.getConfig().dr_max_iters > 0) {
+      max_active_iters = std::min(max_active_iters, RTDM.getConfig().dr_max_iters);
+    }
     const int32_t resumed_iter = metadata.iter;
     const bool resume_before_clean = checkpoints.resume_after == DRCheckpointStage::kMiddleCleanBefore;
     const bool resume_after_clean = checkpoints.resume_after == DRCheckpointStage::kMiddleCleanAfter;
@@ -7785,7 +7788,8 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
       return true;
     }
   }
-  if (drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kPreRepair)) {
+  const bool skip_post_refine = (RTDM.getConfig().dr_skip_post_refine != 0);
+  if (!skip_post_refine && drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kPreRepair)) {
     runPreRepairClean(dr_model);
     metadata.pre_cleaned = false;
     _router.printViolationBreakdown(dr_model, "Pre-repair clean");
@@ -7802,13 +7806,13 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
       return true;
     }
   }
-  if (drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kFinalClean)) {
+  if (!skip_post_refine && drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kFinalClean)) {
     metadata.clean_verified_connectivity = runFinalClean(dr_model);
     if (checkpoint(DRCheckpointStage::kFinalClean)) {
       return true;
     }
   }
-  if (drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kResidual)) {
+  if (!skip_post_refine && drCheckpointOrder(checkpoints.resume_after) < drCheckpointOrder(DRCheckpointStage::kResidual)) {
     metadata.residual_verified_connectivity
         = runResidualMicroWindowRepair(dr_model, kFinalResidualMicroWindowMaxCycles, kResidualMicroWindowLabel, &residual_modified_nets);
     if (!metadata.residual_verified_connectivity) {

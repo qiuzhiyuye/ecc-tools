@@ -61,6 +61,8 @@ class Config
   int32_t enable_dr_final_opt = 0;
   int32_t enable_dr_auto_box_size = 0;
   int32_t dr_box_size = 0;
+  int32_t dr_max_iters = 0;
+  int32_t dr_skip_post_refine = 0;
   int32_t enable_dr_typed_feedback = 0;
   double dr_typed_route_step_ratio = 0.35;
   double dr_typed_route_cap_ratio = 2.0;
