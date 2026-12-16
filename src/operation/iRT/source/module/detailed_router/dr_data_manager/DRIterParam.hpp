@@ -74,6 +74,18 @@ class DRIterParam
   bool get_allow_pin_short_jog() const { return _allow_pin_short_jog; }
   void set_allow_pin_short_jog(bool enabled = true) { _allow_pin_short_jog = enabled; }
   void set_reroute_clean_box(bool enabled) { _reroute_clean_box = enabled; }
+  // Module 3: GR + DR Timing-Aware Fusion (Scheme D)
+  double get_timing_gamma_eff() const { return _timing_gamma_eff; }
+  double get_timing_step_cap() const { return _timing_step_cap; }
+  bool get_timing_eq27() const { return _timing_eq27; }
+  bool get_timing_priority() const { return _timing_priority; }
+  void set_timing_fusion(double gamma_eff, double step_cap, bool eq27, bool priority)
+  {
+    _timing_gamma_eff = gamma_eff;
+    _timing_step_cap = step_cap;
+    _timing_eq27 = eq27;
+    _timing_priority = priority;
+  }
   void retain_routing_effort(const DRIterParam& previous)
   {
     _fixed_rect_unit = std::max(_fixed_rect_unit, previous._fixed_rect_unit);
@@ -121,6 +133,10 @@ class DRIterParam
   bool _reroute_clean_box = false;
   bool _final_clean = false;
   bool _allow_pin_short_jog = false;
+  double _timing_gamma_eff = 0.0;
+  double _timing_step_cap = 0.0;
+  bool _timing_eq27 = false;
+  bool _timing_priority = false;
 };
 
 }  // namespace irt

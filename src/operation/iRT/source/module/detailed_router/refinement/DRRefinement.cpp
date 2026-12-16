@@ -7660,6 +7660,20 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
         const int32_t bonus = std::max<int32_t>(0, ref.max_routed_times - 3);
         curr_param = curr_param.with_scaled_penalties(ref.routed_rect_scale, ref.violation_scale, bonus);
       }
+      // Module 3: GR + DR Timing-Aware Fusion (Scheme D: annealed DRC-safe DR timing preservation).
+      {
+        const auto& tctx = RTDM.getDatabase().get_timing_rc_context();
+        if (tctx.ready && tctx.config.apply_dr && !curr_param.is_final_clean()) {
+          const double anneal = std::pow(std::clamp(tctx.config.dr_anneal, 0.0, 1.0), static_cast<double>(std::max<int32_t>(0, iter - 1)));
+          const double gamma_eff = tctx.config.gamma * tctx.config.dr_gamma_scale * anneal;
+          curr_param.set_timing_fusion(gamma_eff, tctx.config.dr_step_cap, tctx.config.dr_eq27_wire_cost, tctx.config.dr_priority);
+          if (iter == first_iter) {
+            RTLOG.info(Loc::current(), "TimingRC DR Fusion (Scheme D): active_nets=", tctx.net_data_map.size(),
+                       " gamma_eff_iter1=", gamma_eff, " anneal=", tctx.config.dr_anneal,
+                       " step_cap=", tctx.config.dr_step_cap, " priority=", tctx.config.dr_priority);
+          }
+        }
+      }
       if (resume_before_clean && iter == resumed_iter) {
         ensureFullRouteViolations(dr_model);
         outcome = runMiddleCleanStep(dr_model, iter, curr_param, middle_clean_param, middle_controller, std::move(middle), checkpoint,
@@ -7731,6 +7745,14 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
       }
       if (thesis_cfg.enable_dr_typed_feedback != 0 && violation_num > 0) {
         updateTypedDRDrcFeedback(dr_model, iter, curr_param.get_violation_unit());
+      }
+      // Module 3 + Scheme S3: zero-extra-STA online Elmore RC-tree sensitivity refresh during DR.
+      {
+        const auto& tctx = RTDM.getDatabase().get_timing_rc_context();
+        if (tctx.ready && tctx.config.apply_dr && tctx.config.dr_refresh) {
+          RTI.refreshTimingRCContextFromSegments(dr_model.get_curr_result().get_net_detailed_result_map(),
+                                                 /*coords_in_gcell=*/false, tctx.config.ema_mu);
+        }
       }
       const bool should_exit = window_schedule.observe(iter, curr_param.get_size(), violation_num, early_handoff_repair_limit);
       if (window_schedule.size() != curr_param.get_size()) {

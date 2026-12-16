@@ -2198,12 +2198,32 @@ std::vector<int32_t> DetailedRouter::initTaskSchedule(DRBox& dr_box, std::vector
     }
   }
   std::vector<int32_t> routing_net_list;
+  const auto& tctx = RTDM.getDatabase().get_timing_rc_context();
+  const bool apply_timing_priority = (dr_box.get_dr_iter_param() != nullptr && dr_box.get_dr_iter_param()->get_timing_priority() && tctx.ready);
   if (dr_box.get_initial_routing()) {
     std::ranges::sort(net_route_order_list);
+    if (apply_timing_priority) {
+      std::stable_sort(net_route_order_list.begin(), net_route_order_list.end(), [&](int32_t a, int32_t b) {
+        const auto ita = tctx.net_data_map.find(a);
+        const auto itb = tctx.net_data_map.find(b);
+        const double wa = (ita != tctx.net_data_map.end()) ? ita->second.total_weight : 0.0;
+        const double wb = (itb != tctx.net_data_map.end()) ? itb->second.total_weight : 0.0;
+        return wa > wb;
+      });
+    }
     routing_net_list = net_route_order_list;
   } else {
     // A newly built repair box has no local routing history yet.
     updateTaskSchedule(dr_box, net_route_order_list, routing_net_list);
+    if (apply_timing_priority && routing_net_list.size() > 1) {
+      std::stable_sort(routing_net_list.begin(), routing_net_list.end(), [&](int32_t a, int32_t b) {
+        const auto ita = tctx.net_data_map.find(a);
+        const auto itb = tctx.net_data_map.find(b);
+        const double wa = (ita != tctx.net_data_map.end()) ? ita->second.total_weight : 0.0;
+        const double wb = (itb != tctx.net_data_map.end()) ? itb->second.total_weight : 0.0;
+        return wa > wb;
+      });
+    }
   }
   return routing_net_list;
 }
@@ -2394,8 +2414,48 @@ struct DRSearchContext
         congested_lift_weight(box.get_congested_lift_weight()),
         has_congested_lift(!box.get_initial_routing() && !has_evac_core && congested_lift_size > 0 && congested_lift_weight > 0.0),
         via_layer_count(RTDM.getDatabase().get_layer_via_master_list().size()),
-        drc_feedback(box.get_drc_feedback())
+        drc_feedback(box.get_drc_feedback()),
+        timing_step_cap(box.get_dr_iter_param()->get_timing_step_cap()),
+        timing_eq27(box.get_dr_iter_param()->get_timing_eq27())
   {
+    const auto& tctx = RTDM.getDatabase().get_timing_rc_context();
+    const double gamma_eff = box.get_dr_iter_param()->get_timing_gamma_eff();
+    if (tctx.ready && (gamma_eff > 0.0 || tctx.config.power_weight > 0.0)) {
+      if (const auto it = tctx.net_data_map.find(route_net_idx); it != tctx.net_data_map.end()) {
+        const auto& nd = it->second;
+        const bool t_on = (gamma_eff > 0.0) && (nd.sr_driver_gr > 0.0 || nd.sr_driver_gc > 0.0);
+        const bool p_on = nd.power_gc_direct > 0.0;
+        if (t_on || p_on) {
+          const double inv_dbu = 1.0 / static_cast<double>(std::max<int32_t>(1, RTDM.getDatabase().get_micron_dbu()));
+          const size_t n_layers = tctx.layer_rc.size();
+          timing_add_per_dbu.assign(n_layers, 0.0);
+          timing_rc_ratio.assign(n_layers, 1.0);
+          double min_ratio = 1.0;
+          const double den = (t_on ? gamma_eff * (nd.sr_driver_gr * tctx.r0_ohm_per_um + nd.sr_driver_gc * tctx.c0_pf_per_um) : 0.0)
+                             + (p_on ? nd.power_gc_direct * tctx.c0_pf_per_um : 0.0);
+          for (size_t z = 0; z < n_layers; ++z) {
+            const auto [r_l, c_l] = tctx.layer_rc[z];
+            if (!std::isfinite(r_l) || !std::isfinite(c_l) || r_l <= 0.0 || c_l <= 0.0) {
+              continue;
+            }
+            const double add_um = (t_on ? gamma_eff * (nd.sr_driver_gr * r_l + nd.sr_driver_gc * c_l) : 0.0)
+                                  + (p_on ? nd.power_gc_direct * c_l : 0.0);
+            if (std::isfinite(add_um) && add_um > 0.0) {
+              timing_add_per_dbu[z] = add_um * inv_dbu;
+            }
+            if (timing_eq27 && den > 0.0 && std::isfinite(add_um / den)) {
+              const double ratio = std::max(1e-6, add_um / den);
+              timing_rc_ratio[z] = ratio;
+              min_ratio = std::min(min_ratio, ratio);
+            }
+          }
+          if (timing_eq27) {
+            min_wire_unit *= min_ratio;
+          }
+          has_timing_rc = true;
+        }
+      }
+    }
     if (has_evac_core) {
       const PlanarRect& core = box.get_evacuation_core_rect();
       x_in_evac.resize(graph.nx());
@@ -2473,7 +2533,7 @@ struct DRSearchContext
   const double prefer_wire_unit;
   const double non_prefer_wire_unit;
   const double off_track_wire_unit;
-  const double min_wire_unit;
+  double min_wire_unit;
   const double via_unit;
   const double bend_unit;
   const double fixed_rect_unit;
@@ -2501,6 +2561,11 @@ struct DRSearchContext
   const bool has_congested_lift;
   const size_t via_layer_count;
   const DRDrcFeedback* const drc_feedback;
+  const double timing_step_cap;
+  const bool timing_eq27;
+  bool has_timing_rc = false;
+  std::vector<double> timing_add_per_dbu;
+  std::vector<double> timing_rc_ratio;
   std::vector<uint8_t> x_in_evac;
   std::vector<uint8_t> y_in_evac;
 };
@@ -2687,6 +2752,17 @@ bool searchDRPath(DRRouteState& route_state, DRBoxGraph& graph, const DRSearchCo
                                       | ctx.getCongestedLiftMask(graph.xLocalGCell(xv), graph.yLocalGCell(yv));
           if ((gcell_mask & (uint64_t{1} << zu)) != 0) {
             wire_cost += wire_length * (ctx.congested_lift_weight * ctx.prefer_wire_unit);
+          }
+        }
+        if (ctx.has_timing_rc && zu >= 0 && static_cast<size_t>(zu) < ctx.timing_add_per_dbu.size()) {
+          double timing_add = wire_length * ctx.timing_add_per_dbu[static_cast<size_t>(zu)];
+          if (ctx.timing_step_cap > 0.0 && wire_cost > 0.0) {
+            timing_add = std::min(timing_add, ctx.timing_step_cap * wire_cost);
+          }
+          if (ctx.timing_eq27) {
+            wire_cost = wire_cost * ctx.timing_rc_ratio[static_cast<size_t>(zu)] + timing_add;
+          } else {
+            wire_cost += timing_add;
           }
         }
 
