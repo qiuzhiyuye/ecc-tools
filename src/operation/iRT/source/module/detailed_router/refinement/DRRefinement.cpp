@@ -7754,8 +7754,10 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
                                                  /*coords_in_gcell=*/false, tctx.config.ema_mu);
         }
       }
-      const bool should_exit = window_schedule.observe(iter, curr_param.get_size(), violation_num, early_handoff_repair_limit);
-      if (window_schedule.size() != curr_param.get_size()) {
+      const bool custom_box_size = (thesis_cfg.enable_dr_auto_box_size != 0 || thesis_cfg.dr_box_size >= 3);
+      const int32_t observed_window_size = custom_box_size ? window_schedule.size() : curr_param.get_size();
+      const bool should_exit = window_schedule.observe(iter, observed_window_size, violation_num, early_handoff_repair_limit);
+      if (!custom_box_size && window_schedule.size() != curr_param.get_size()) {
         RTLOG.info(Loc::current(), "Adaptive DR window: iter=", iter, " size=", curr_param.get_size(), "->", window_schedule.size(),
                    " reason=", window_schedule.transitionReason(), " drc=", violation_num);
       }
