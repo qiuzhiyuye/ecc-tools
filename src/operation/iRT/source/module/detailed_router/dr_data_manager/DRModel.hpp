@@ -27,6 +27,7 @@
 
 #include "DRBox.hpp"
 #include "DRBoxId.hpp"
+#include "DRDrcFeedback.hpp"
 #include "DRIterParam.hpp"
 #include "DRModelResult.hpp"
 #include "DRNet.hpp"
@@ -121,6 +122,8 @@ class DRModel
   std::vector<std::vector<DRBoxId>>& get_dr_box_id_list_list() { return _dr_box_id_list_list; }
   std::vector<int32_t>& get_gcell_x_box_idx_list() { return _gcell_x_box_idx_list; }
   std::vector<int32_t>& get_gcell_y_box_idx_list() { return _gcell_y_box_idx_list; }
+  DRDrcFeedback& get_drc_feedback() { return _drc_feedback; }
+  const DRDrcFeedback& get_drc_feedback() const { return _drc_feedback; }
   // setter
   void set_dr_net_list(const std::vector<DRNet>& dr_net_list) { _dr_net_list = dr_net_list; }
   void set_dr_net_list(std::vector<DRNet>&& dr_net_list) { _dr_net_list = std::move(dr_net_list); }
@@ -147,6 +150,7 @@ class DRModel
   std::vector<std::vector<DRBoxId>> _dr_box_id_list_list;
   std::vector<int32_t> _gcell_x_box_idx_list;
   std::vector<int32_t> _gcell_y_box_idx_list;
+  DRDrcFeedback _drc_feedback;
 };
 
 }  // namespace irt

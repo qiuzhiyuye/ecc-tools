@@ -50,6 +50,7 @@ class RVModel;
 namespace irt {
 
 struct DRWindowRefinement;
+class DRDrcFeedback;
 
 struct DRBoxDRCCache
 {
@@ -306,6 +307,8 @@ class DRBox
   }
   DRRouteState& get_route_state() { return _route_state; }
   DRPatchState& get_patch_state() { return _patch_state; }
+  const DRDrcFeedback* get_drc_feedback() const { return _drc_feedback; }
+  void set_drc_feedback(const DRDrcFeedback* drc_feedback) { _drc_feedback = drc_feedback; }
 
  private:
   // Borrowed from the active refinement pass while its windows are routed.
@@ -349,6 +352,7 @@ class DRBox
   DRShapeIndex _routed_shape_index;
   DRRouteState _route_state;
   DRPatchState _patch_state;
+  const DRDrcFeedback* _drc_feedback = nullptr;
 };
 
 }  // namespace irt

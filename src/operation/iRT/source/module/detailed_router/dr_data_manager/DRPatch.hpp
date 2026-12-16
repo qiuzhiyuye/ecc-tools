@@ -38,6 +38,7 @@ class DRPatch
   double get_fixed_rect_cost() const { return _fixed_rect_cost; }
   double get_routed_rect_cost() const { return _routed_rect_cost; }
   double get_evacuation_cost() const { return _evacuation_cost; }
+  double get_feedback_cost() const { return _feedback_cost; }
   Direction get_direction() const { return _direction; }
   int32_t get_overlap_area() const { return _overlap_area; }
   // const getter
@@ -47,6 +48,7 @@ class DRPatch
   void set_fixed_rect_cost(const double fixed_rect_cost) { _fixed_rect_cost = fixed_rect_cost; }
   void set_routed_rect_cost(const double routed_rect_cost) { _routed_rect_cost = routed_rect_cost; }
   void set_evacuation_cost(const double evacuation_cost) { _evacuation_cost = evacuation_cost; }
+  void set_feedback_cost(const double feedback_cost) { _feedback_cost = feedback_cost; }
   void set_direction(const Direction& direction) { _direction = direction; }
   void set_overlap_area(const int32_t overlap_area) { _overlap_area = overlap_area; }
   // function
@@ -57,6 +59,7 @@ class DRPatch
   double _fixed_rect_cost = 0.0;
   double _routed_rect_cost = 0.0;
   double _evacuation_cost = 0.0;
+  double _feedback_cost = 0.0;
   Direction _direction = Direction::kNone;
   int32_t _overlap_area = 0;
 };
@@ -75,6 +78,9 @@ struct CmpDRPatch
     }
     if (first_patch.get_evacuation_cost() != second_patch.get_evacuation_cost()) {
       return first_patch.get_evacuation_cost() < second_patch.get_evacuation_cost();
+    }
+    if (first_patch.get_feedback_cost() != second_patch.get_feedback_cost()) {
+      return first_patch.get_feedback_cost() < second_patch.get_feedback_cost();
     }
     // 层方向优先
     bool first_prefer = first_patch.get_direction() == layer_direction;

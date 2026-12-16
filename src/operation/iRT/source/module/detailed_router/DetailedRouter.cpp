@@ -246,6 +246,9 @@ void DetailedRouter::initDRBoxMap(DRModel& dr_model)
       dr_box.set_dr_iter_param(&dr_iter_param);
       dr_box.set_initial_routing(dr_model.get_initial_routing());
       dr_box.set_dirty(false);
+      dr_box.set_drc_feedback((RTDM.getConfig().enable_dr_typed_feedback != 0 && dr_model.get_drc_feedback().hasPrices())
+                                  ? &dr_model.get_drc_feedback()
+                                  : nullptr);
     }
   }
 
@@ -2390,7 +2393,8 @@ struct DRSearchContext
         congested_lift_gcell_y_size(box.get_gcell_y_size()),
         congested_lift_weight(box.get_congested_lift_weight()),
         has_congested_lift(!box.get_initial_routing() && !has_evac_core && congested_lift_size > 0 && congested_lift_weight > 0.0),
-        via_layer_count(RTDM.getDatabase().get_layer_via_master_list().size())
+        via_layer_count(RTDM.getDatabase().get_layer_via_master_list().size()),
+        drc_feedback(box.get_drc_feedback())
   {
     if (has_evac_core) {
       const PlanarRect& core = box.get_evacuation_core_rect();
@@ -2496,6 +2500,7 @@ struct DRSearchContext
   const double congested_lift_weight;
   const bool has_congested_lift;
   const size_t via_layer_count;
+  const DRDrcFeedback* const drc_feedback;
   std::vector<uint8_t> x_in_evac;
   std::vector<uint8_t> y_in_evac;
 };
@@ -2703,6 +2708,9 @@ bool searchDRPath(DRRouteState& route_state, DRBoxGraph& graph, const DRSearchCo
       known_cost += via_cost;
       known_cost += bend_cost;
       known_cost += self_cost;
+      if (ctx.drc_feedback != nullptr) {
+        known_cost += ctx.drc_feedback->cost(ctx.net_idx, zu, x_coords[xu], y_coords[yu], zv, x_coords[xv], y_coords[yv]);
+      }
       if (strict_obstacles && !std::isfinite(known_cost)) {
         continue;
       }
@@ -3643,6 +3651,12 @@ void DetailedRouter::updatePatchCost(DRBox& dr_box, DRPatch& dr_patch, const std
     }
   }
   dr_patch.set_evacuation_cost(evacuation_cost);
+  double feedback_cost = 0.0;
+  if (dr_box.get_drc_feedback() != nullptr) {
+    feedback_cost = dr_box.get_drc_feedback()->patchCost(
+        curr_net_idx, layer, {patch_rect.get_ll_x(), patch_rect.get_ll_y(), patch_rect.get_ur_x(), patch_rect.get_ur_y()});
+  }
+  dr_patch.set_feedback_cost(feedback_cost);
   dr_patch.set_direction(patch_rect.getRectDirection(layer_direction));
   int64_t overlap_area = 0;
   for (const GTLRectInt& gtl_rect : poly_rect_list) {
@@ -4941,6 +4955,9 @@ void DetailedRouter::initRepairDRBox(DRModel& dr_model, DRBox& dr_box, const Pla
   dr_box.set_dr_iter_param(&dr_model.get_dr_iter_param());
   dr_box.set_initial_routing(false);
   dr_box.set_dirty(false);
+  dr_box.set_drc_feedback((RTDM.getConfig().enable_dr_typed_feedback != 0 && dr_model.get_drc_feedback().hasPrices())
+                              ? &dr_model.get_drc_feedback()
+                              : nullptr);
 }
 
 void DetailedRouter::splitRepairBoxResult(DRModel& dr_model, DRBox& dr_box)

@@ -92,6 +92,14 @@ class DRIterParam
     result._offset_y = offset_y;
     return result;
   }
+  DRIterParam with_scaled_penalties(double routed_scale, double violation_scale, int32_t max_routed_bonus = 0) const
+  {
+    DRIterParam result = *this;
+    result._routed_rect_unit *= routed_scale;
+    result._violation_unit *= violation_scale;
+    result._max_routed_times = std::max<int32_t>(1, result._max_routed_times + max_routed_bonus);
+    return result;
+  }
 
  private:
   double _prefer_wire_unit = 0;

@@ -39,7 +39,10 @@
 #include <unordered_set>
 
 #include "AccessPoint.hpp"
+#include "DRAutoBoxSize.hpp"
 #include "DRCEngine.hpp"
+#include "DRDrcFeedback.hpp"
+#include "DRFinalPolicy.hpp"
 #include "DataManager.hpp"
 #include "DetailedRouter.hpp"
 #include "EXTLayerRect.hpp"
@@ -7338,6 +7341,199 @@ std::vector<int32_t> loadResidualCleanScope(const std::filesystem::path& directo
 
 }
 
+namespace {
+
+struct DRViolationCHAState
+{
+  double c = 0.5;
+  double h = 0.5;
+  double alignment = 0.5;
+  double persistence = 0.0;
+  bool persistence_valid = false;
+  bool alignment_valid = false;
+};
+
+using DRViolationMarkerKey = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, int32_t>;
+
+DRViolationCHAState computeDRViolationCHA(const std::vector<Violation>& violations,
+                                          const std::set<DRViolationMarkerKey>& prev_keys,
+                                          std::set<DRViolationMarkerKey>& curr_keys,
+                                          int32_t box_size)
+{
+  DRViolationCHAState out;
+  curr_keys.clear();
+  if (violations.empty()) {
+    out.persistence = 0.0;
+    out.persistence_valid = !prev_keys.empty();
+    out.alignment_valid = true;
+    return out;
+  }
+  auto& gcell_axis = RTDM.getDatabase().get_gcell_axis();
+  std::map<std::pair<int32_t, int32_t>, int32_t> gcell_counts;
+  int32_t repeated = 0;
+  int32_t boundary_aligned = 0;
+  const int32_t safe_box = std::max<int32_t>(1, box_size);
+  for (const Violation& v : violations) {
+    const auto& shape = v.get_violation_shape();
+    const auto& r = shape.get_real_rect();
+    const DRViolationMarkerKey key{static_cast<int32_t>(v.get_violation_type()), shape.get_layer_idx(),
+                                   r.get_ll_x(), r.get_ll_y(), r.get_ur_x(), r.get_ur_y()};
+    curr_keys.insert(key);
+    if (prev_keys.contains(key)) {
+      ++repeated;
+    }
+    const PlanarRect gr = RTUTIL.getClosedGCellGridRect(r, gcell_axis);
+    const int32_t gx = gr.get_ll_x();
+    const int32_t gy = gr.get_ll_y();
+    gcell_counts[{gx, gy}]++;
+    if ((gx % safe_box == 0) || (gy % safe_box == 0)) {
+      ++boundary_aligned;
+    }
+  }
+  const double total = static_cast<double>(violations.size());
+  int32_t max_cell_cnt = 0;
+  for (const auto& [_, cnt] : gcell_counts) {
+    max_cell_cnt = std::max(max_cell_cnt, cnt);
+  }
+  // Spatial concentration c, hotspot density h, boundary alignment, and cross-iteration persistence.
+  out.c = std::clamp(1.0 - static_cast<double>(gcell_counts.size()) / std::max(1.0, total), 0.0, 1.0);
+  out.h = std::clamp(static_cast<double>(max_cell_cnt) / std::max(1.0, total), 0.0, 1.0);
+  out.alignment = std::clamp(static_cast<double>(boundary_aligned) / std::max(1.0, total), 0.0, 1.0);
+  out.alignment_valid = true;
+  if (!prev_keys.empty()) {
+    out.persistence = std::clamp(static_cast<double>(repeated) / std::max(1.0, total), 0.0, 1.0);
+    out.persistence_valid = true;
+  }
+  return out;
+}
+
+void updateTypedDRDrcFeedback(DRModel& dr_model, int32_t iter, double violation_unit)
+{
+  const Config& cfg = RTDM.getConfig();
+  if (cfg.enable_dr_typed_feedback == 0 || iter <= 0) {
+    return;
+  }
+  auto& feedback = dr_model.get_drc_feedback();
+  feedback.setStabilityPolicy(/*history_ttl=*/2, /*history_decay=*/0.5,
+                              /*edge_cap_ratio=*/std::max(0.5, cfg.dr_typed_route_cap_ratio),
+                              static_cast<size_t>(std::max<int32_t>(1, cfg.dr_typed_min_obs)));
+  feedback.setPairwiseSeverityCap(4.0);
+
+  const auto& violations = dr_model.get_curr_result().get_route_violation_list();
+  const auto& net_routes = dr_model.get_curr_result().get_net_detailed_result_map();
+  const auto& routing_layers = RTDM.getDatabase().get_routing_layer_list();
+  const int32_t halo = std::max<int32_t>(1, RTDM.getOnlyPitch());
+  constexpr size_t kMaxFeedbackStates = 4096;
+
+  auto intersectsHalo = [&](const PlanarRect& a, const PlanarRect& b) {
+    return (a.get_ll_x() - halo <= b.get_ur_x()) && (b.get_ll_x() - halo <= a.get_ur_x())
+           && (a.get_ll_y() - halo <= b.get_ur_y()) && (b.get_ll_y() - halo <= a.get_ur_y());
+  };
+
+  for (const Violation& v : violations) {
+    const auto& vshape = v.get_violation_shape();
+    const int32_t vlayer = vshape.get_layer_idx();
+    const PlanarRect& vrect = vshape.get_real_rect();
+    DRDrcFeedbackKey key;
+    key.type = v.get_violation_type();
+    key.layer = vlayer;
+    key.marker = DRLazyRect{vrect.get_ll_x(), vrect.get_ll_y(), vrect.get_ur_x(), vrect.get_ur_y()};
+    key.nets = v.get_violation_net_set();
+    key.required_size = v.get_required_size();
+
+    std::set<DRShortMember> members;
+    for (int32_t net_idx : key.nets) {
+      if (net_idx < 0) {
+        continue;
+      }
+      auto rit = net_routes.find(net_idx);
+      if (rit == net_routes.end()) {
+        continue;
+      }
+      for (const auto& seg : rit->second) {
+        const auto& a = seg.get_first();
+        const auto& b = seg.get_second();
+        if (a.get_layer_idx() == b.get_layer_idx()) {
+          const int32_t l = a.get_layer_idx();
+          if (v.get_is_routing() && l != vlayer) {
+            continue;
+          }
+          const int32_t half_w = (l >= 0 && static_cast<size_t>(l) < routing_layers.size())
+                                     ? std::max<int32_t>(1, routing_layers[static_cast<size_t>(l)].get_min_width() / 2)
+                                     : 1;
+          const PlanarRect sr(std::min(a.get_x(), b.get_x()) - half_w, std::min(a.get_y(), b.get_y()) - half_w,
+                              std::max(a.get_x(), b.get_x()) + half_w, std::max(a.get_y(), b.get_y()) + half_w);
+          if (!intersectsHalo(sr, vrect)) {
+            continue;
+          }
+          if (auto w = DRLazyWire::make(net_idx, l, a.get_x(), a.get_y(), b.get_x(), b.get_y(), half_w)) {
+            const int32_t marker_mid = w->line.vertical ? ((vrect.get_ll_y() + vrect.get_ur_y()) / 2)
+                                                        : ((vrect.get_ll_x() + vrect.get_ur_x()) / 2);
+            const int32_t offset = std::clamp(marker_mid, w->low, std::max(w->low, w->high - 1));
+            members.insert(DRShortMember{DRLazyPrimitive{w->line, offset, w->half_width}});
+          }
+        } else {
+          const int32_t lower = std::min(a.get_layer_idx(), b.get_layer_idx());
+          const int32_t upper = std::max(a.get_layer_idx(), b.get_layer_idx());
+          if (v.get_is_routing() && vlayer != lower && vlayer != upper) {
+            continue;
+          }
+          const PlanarRect vr(a.get_x() - halo, a.get_y() - halo, a.get_x() + halo, a.get_y() + halo);
+          if (!intersectsHalo(vr, vrect)) {
+            continue;
+          }
+          const DRLazyRect vlr{vr.get_ll_x(), vr.get_ll_y(), vr.get_ur_x(), vr.get_ur_y()};
+          DRViaGeometry vg{DRViaKey{net_idx, lower, a.get_x(), a.get_y()}, vlr, vlr};
+          members.insert(DRShortMember{vg});
+        }
+      }
+    }
+    feedback.observe(key, members, iter, kMaxFeedbackStates);
+  }
+
+  const auto wanted = feedback.members();
+  DRDrcFeedbackOccupancy occupancy(wanted);
+  std::set<int32_t> wanted_nets;
+  for (const auto& m : wanted) {
+    wanted_nets.insert(m.net());
+  }
+  for (int32_t net_idx : wanted_nets) {
+    auto rit = net_routes.find(net_idx);
+    if (rit == net_routes.end()) {
+      continue;
+    }
+    for (const auto& seg : rit->second) {
+      const auto& a = seg.get_first();
+      const auto& b = seg.get_second();
+      if (a.get_layer_idx() == b.get_layer_idx()) {
+        const int32_t l = a.get_layer_idx();
+        const int32_t half_w = (l >= 0 && static_cast<size_t>(l) < routing_layers.size())
+                                   ? std::max<int32_t>(1, routing_layers[static_cast<size_t>(l)].get_min_width() / 2)
+                                   : 1;
+        if (auto w = DRLazyWire::make(net_idx, l, a.get_x(), a.get_y(), b.get_x(), b.get_y(), half_w)) {
+          occupancy.add(*w);
+        }
+      } else {
+        const int32_t lower = std::min(a.get_layer_idx(), b.get_layer_idx());
+        const DRLazyRect vlr{a.get_x() - halo, a.get_y() - halo, a.get_x() + halo, a.get_y() + halo};
+        DRViaGeometry vg{DRViaKey{net_idx, lower, a.get_x(), a.get_y()}, vlr, vlr};
+        occupancy.add(vg);
+      }
+    }
+  }
+
+  const double safe_vunit = std::max(1.0, violation_unit);
+  const double route_step = std::max(1e-6, cfg.dr_typed_route_step_ratio * safe_vunit);
+  const double route_cap = std::max(route_step, cfg.dr_typed_route_cap_ratio * safe_vunit);
+  const double repair_step = std::max(1e-6, cfg.dr_typed_repair_step_ratio * safe_vunit);
+  const double repair_cap = std::max(repair_step, cfg.dr_typed_repair_cap_ratio * safe_vunit);
+  const auto stats = feedback.update(occupancy, route_step, route_cap, repair_step, repair_cap, iter);
+  RTLOG.info(Loc::current(), "Typed DR DRC feedback iter=", iter, " states=", stats.states, " active=", stats.active,
+             " priced=", stats.priced, " price_mass=", stats.price_mass);
+}
+
+}  // namespace
+
 bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIterParam>& normal_params, std::vector<DRIterParam>& repair_params,
                                              const DRCheckpointOptions& checkpoints)
 {
@@ -7428,10 +7624,42 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
       }
     }
     int32_t last_sampled_iter = checkpoints.resume_after == DRCheckpointStage::kIter1 ? 1 : 0;
+    const Config& thesis_cfg = RTDM.getConfig();
+    const int32_t gcell_x = RTDM.getDatabase().get_gcell_map().get_x_size();
+    const int32_t gcell_y = RTDM.getDatabase().get_gcell_map().get_y_size();
+    int64_t online_initial_drc = -1;
+    int64_t online_prev_drc = -1;
+    std::set<DRViolationMarkerKey> online_prev_markers;
+    bool online_policy_locked = false;
+    std::string online_action_name = "follow_reference";
+    int32_t online_action_round = 0;
+    int32_t auto_box_prev_size = 0;
+    int64_t auto_box_prev_drc = 0;
+    int64_t auto_box_curr_drc = 0;
+    if (thesis_cfg.enable_dr_typed_feedback != 0) {
+      dr_model.get_drc_feedback().clear();
+    }
     for (int32_t iter = first_iter; iter <= max_active_iters; ++iter) {
       Monitor monitor;
       DRMiddleOutcome outcome;
       auto curr_param = window_schedule.buildIterParam(iter, normal_templates);
+      if (thesis_cfg.enable_dr_auto_box_size != 0) {
+        const auto box_dec = selectDRAutoBoxSize(iter, gcell_x, gcell_y, static_cast<int64_t>(active_net_num),
+                                                 auto_box_prev_size, auto_box_prev_drc, auto_box_curr_drc,
+                                                 thesis_cfg.dr_box_size);
+        curr_param = curr_param.with_window(box_dec.size, box_dec.offset, box_dec.offset);
+        auto_box_prev_size = box_dec.size;
+        RTLOG.info(Loc::current(), "DR AutoBoxSize iter=", iter, " size=", box_dec.size, " offset=", box_dec.offset,
+                   " max_safe=", box_dec.max_safe_size, " reason=", box_dec.reason);
+      } else if (thesis_cfg.dr_box_size >= 3) {
+        const int32_t manual_off = computeDRBoxOffset(iter, thesis_cfg.dr_box_size);
+        curr_param = curr_param.with_window(thesis_cfg.dr_box_size, manual_off, manual_off);
+      }
+      if (thesis_cfg.enable_dr_final_opt != 0) {
+        const auto ref = getDRRQ2ReferenceParams(iter, online_action_name, online_action_round);
+        const int32_t bonus = std::max<int32_t>(0, ref.max_routed_times - 3);
+        curr_param = curr_param.with_scaled_penalties(ref.routed_rect_scale, ref.violation_scale, bonus);
+      }
       if (resume_before_clean && iter == resumed_iter) {
         ensureFullRouteViolations(dr_model);
         outcome = runMiddleCleanStep(dr_model, iter, curr_param, middle_clean_param, middle_controller, std::move(middle), checkpoint,
@@ -7474,6 +7702,36 @@ bool DRRefinementImpl::routeOptimizedDRModel(DRModel& dr_model, std::vector<DRIt
         return true;
       }
       const int32_t violation_num = _router.getRouteViolationNum(dr_model);
+      if (thesis_cfg.enable_dr_auto_box_size != 0) {
+        auto_box_prev_drc = (iter == first_iter) ? violation_num : auto_box_curr_drc;
+        auto_box_curr_drc = violation_num;
+      }
+      if (thesis_cfg.enable_dr_final_opt != 0) {
+        if (online_initial_drc < 0) {
+          online_initial_drc = violation_num;
+        }
+        std::set<DRViolationMarkerKey> curr_markers;
+        const auto cha = computeDRViolationCHA(dr_model.get_curr_result().get_route_violation_list(),
+                                               online_prev_markers, curr_markers, curr_param.get_size());
+        if (!online_policy_locked && iter >= 2 && iter <= 5 && online_prev_drc >= 0) {
+          const auto dec = evaluateDRRQ2OnlineStateV43(iter, online_initial_drc, online_prev_drc, violation_num,
+                                                       cha.c, cha.h, cha.alignment, cha.persistence,
+                                                       cha.persistence_valid, /*invariant_valid=*/true,
+                                                       cha.alignment_valid);
+          if (dec.lock) {
+            online_policy_locked = true;
+            online_action_name = getDRRQ2OnlineActionName(dec.action);
+            online_action_round = iter + 1;
+            RTLOG.info(Loc::current(), "DR OnlinePolicy iter=", iter, " locked action=", online_action_name,
+                       " reason=", dec.reason, " c=", cha.c, " h=", cha.h, " persist=", cha.persistence);
+          }
+        }
+        online_prev_drc = violation_num;
+        online_prev_markers = std::move(curr_markers);
+      }
+      if (thesis_cfg.enable_dr_typed_feedback != 0 && violation_num > 0) {
+        updateTypedDRDrcFeedback(dr_model, iter, curr_param.get_violation_unit());
+      }
       const bool should_exit = window_schedule.observe(iter, curr_param.get_size(), violation_num, early_handoff_repair_limit);
       if (window_schedule.size() != curr_param.get_size()) {
         RTLOG.info(Loc::current(), "Adaptive DR window: iter=", iter, " size=", curr_param.get_size(), "->", window_schedule.size(),
