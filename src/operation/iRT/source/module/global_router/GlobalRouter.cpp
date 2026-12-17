@@ -372,29 +372,6 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
   initNetList();
 
   // Module 1: Build timing-driven RC gradient context (S1/S2/S3) when enabled.
-  auto collectGRTreeSegments = [&]() {
-    std::map<int32_t, std::vector<Segment<LayerCoord>>> seg_map;
-    const auto& ctx = RTDM.getDatabase().get_timing_rc_context();
-    for (const GRNet& gr_net : net_list_) {
-      const int32_t nidx = gr_net.get_origin_net()->get_net_idx();
-      if (!ctx.net_data_map.contains(nidx)) {
-        continue;
-      }
-      const GRTree& tr = gr_net.get_tree();
-      auto& out = seg_map[nidx];
-      out.reserve(tr.wire_list.size() + tr.via_list.size());
-      for (const auto& w : tr.wire_list) {
-        out.emplace_back(w.first, w.second);
-      }
-      for (const auto& v : tr.via_list) {
-        for (int32_t l = v.bottom_layer_idx; l < v.top_layer_idx; ++l) {
-          out.emplace_back(LayerCoord(v.coord, l), LayerCoord(v.coord, l + 1));
-        }
-      }
-    }
-    return seg_map;
-  };
-
   const Config& rt_cfg = RTDM.getConfig();
   if (rt_cfg.enable_timing_rc_gr != 0) {
     auto& ctx = RTDM.getDatabase().get_timing_rc_context();
@@ -402,18 +379,30 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     if (ctx.ready) {
       params_.timing_rc = &ctx;
       params_.maze_cost_ctx = &maze_cost_context_;
-      if (ctx.config.sr_priority) {
+      if (ctx.config.sr_priority && !ctx.net_data_map.empty()) {
+        double max_w = 0.0;
+        for (const auto& [_, nd] : ctx.net_data_map) {
+          max_w = std::max(max_w, nd.total_weight);
+        }
+        const double prio_thresh = std::max(1e-4, 0.01 * max_w);
+        size_t prioritized_cnt = 0;
+        for (const auto& [_, nd] : ctx.net_data_map) {
+          if (nd.total_weight >= prio_thresh) {
+            ++prioritized_cnt;
+          }
+        }
         std::stable_sort(net_list_.begin(), net_list_.end(), [&](const GRNet& a, const GRNet& b) {
           if (a.isClock() != b.isClock()) {
             return a.isClock();
           }
           const auto ita = ctx.net_data_map.find(a.get_origin_net()->get_net_idx());
           const auto itb = ctx.net_data_map.find(b.get_origin_net()->get_net_idx());
-          const double wa = (ita != ctx.net_data_map.end()) ? ita->second.total_weight : 0.0;
-          const double wb = (itb != ctx.net_data_map.end()) ? itb->second.total_weight : 0.0;
+          const double wa = (ita != ctx.net_data_map.end() && ita->second.total_weight >= prio_thresh) ? ita->second.total_weight : 0.0;
+          const double wb = (itb != ctx.net_data_map.end() && itb->second.total_weight >= prio_thresh) ? itb->second.total_weight : 0.0;
           return wa > wb;
         });
-        RTLOG.info(Loc::current(), "TimingRC GR priority sort applied to ", net_list_.size(), " nets.");
+        RTLOG.info(Loc::current(), "TimingRC GR priority sort applied to ", prioritized_cnt, "/", net_list_.size(),
+                   " critical nets (thresh=", prio_thresh, ").");
       }
     }
   }
@@ -437,7 +426,8 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     params_.trial_prior_remaining_ratio = 0.0;
     reportDetourStat("GR pattern");
     if (params_.timing_rc != nullptr && params_.timing_rc->ready && params_.timing_rc->config.sr_refresh) {
-      RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(), /*coords_in_gcell=*/true, params_.timing_rc->config.ema_mu);
+      RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(/*all_signal_nets=*/true), /*coords_in_gcell=*/true,
+                                             params_.timing_rc->config.ema_mu);
     }
     if (ecc::replay::enabled()) {
       captureReplay("patternRoute");
@@ -448,11 +438,11 @@ bool GlobalRouter::route(const std::filesystem::path& checkpoint_dir, bool resum
     reportDetourStat("GR maze failed");
     mazeRerouteOverflowNets();
     reportDetourStat("GR maze overflow");
-    if (params_.timing_rc != nullptr && params_.timing_rc->ready && params_.timing_rc->config.sr_refresh) {
-      RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(), /*coords_in_gcell=*/true, params_.timing_rc->config.ema_mu);
-    }
     fallbackRoute();
     reportDetourStat("GR fallback");
+    if (params_.timing_rc != nullptr && params_.timing_rc->ready && params_.timing_rc->config.sr_refresh) {
+      rerouteTimingCriticalNets();
+    }
     cleanupDetourNets();
     reportDetourStat("GR cleanup");
     if (!checkpoint_dir.empty()) {
@@ -1306,6 +1296,106 @@ void GlobalRouter::fallbackRoute()
     RTLOG.warn(Loc::current(), "Net ", net.get_origin_net()->get_net_name(), " has no maze path, connected by straight lines ignoring supply.");
   }
   unrouted_net_idx_list_.clear();
+}
+
+std::map<int32_t, std::vector<Segment<LayerCoord>>> GlobalRouter::collectGRTreeSegments(bool all_signal_nets) const
+{
+  std::map<int32_t, std::vector<Segment<LayerCoord>>> seg_map;
+  const auto& ctx = RTDM.getDatabase().get_timing_rc_context();
+  const bool use_surrogate = all_signal_nets && ctx.surrogate != nullptr && !ctx.surrogate->net_meta.empty();
+  for (const GRNet& gr_net : net_list_) {
+    if (gr_net.isClock()) {
+      continue;
+    }
+    const int32_t nidx = gr_net.get_origin_net()->get_net_idx();
+    if (use_surrogate) {
+      if (ctx.surrogate->net_meta.find(nidx) == ctx.surrogate->net_meta.end() && !ctx.net_data_map.contains(nidx)) {
+        continue;
+      }
+    } else if (!all_signal_nets && !ctx.net_data_map.contains(nidx)) {
+      continue;
+    }
+    const GRTree& tr = gr_net.get_tree();
+    auto& out = seg_map[nidx];
+    out.reserve(tr.wire_list.size() + tr.via_list.size());
+    for (const auto& w : tr.wire_list) {
+      out.emplace_back(w.first, w.second);
+    }
+    for (const auto& v : tr.via_list) {
+      for (int32_t l = v.bottom_layer_idx; l < v.top_layer_idx; ++l) {
+        out.emplace_back(LayerCoord(v.coord, l), LayerCoord(v.coord, l + 1));
+      }
+    }
+  }
+  return seg_map;
+}
+
+void GlobalRouter::rerouteTimingCriticalNets()
+{
+  if (params_.timing_rc == nullptr || !params_.timing_rc->ready || !params_.timing_rc->config.sr_refresh) {
+    return;
+  }
+  Monitor monitor;
+  RTLOG.info(Loc::current(), "TimingRC S3 Pass-2 timing-critical reroute starting...");
+
+  const int num_threads = routingThreadCount();
+  const size_t max_k = std::clamp<size_t>(net_list_.size() / 20, 1500, 5000);
+  GRParams timing_params = params_;
+  timing_params.cost_weight = params_.initial_cost_weight;
+
+  constexpr int kMaxS3Rounds = 2;
+  for (int round = 0; round < kMaxS3Rounds; ++round) {
+    RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(/*all_signal_nets=*/true), /*coords_in_gcell=*/true,
+                                           params_.timing_rc->config.ema_mu);
+    if (params_.timing_rc->net_data_map.empty()) {
+      break;
+    }
+
+    std::vector<double> scores(net_list_.size(), 0.0);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1)
+    for (size_t i = 0; i < net_list_.size(); ++i) {
+      const GRNet& net = net_list_[i];
+      if (net.isClock() || net.get_tree().wire_list.empty()) {
+        continue;
+      }
+      scores[i] = computeNetTreeTimingRCCost(grid_graph_, net, timing_params, net.get_tree());
+    }
+
+    std::vector<std::pair<double, size_t>> ranked;
+    ranked.reserve(std::min(net_list_.size(), params_.timing_rc->net_data_map.size()));
+    for (size_t i = 0; i < scores.size(); ++i) {
+      if (scores[i] > 1e-12) {
+        ranked.emplace_back(scores[i], i);
+      }
+    }
+    if (ranked.empty()) {
+      break;
+    }
+
+    const size_t pick = std::min(ranked.size(), max_k);
+    std::partial_sort(ranked.begin(), ranked.begin() + pick, ranked.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<size_t> indices;
+    indices.reserve(pick);
+    for (size_t i = 0; i < pick; ++i) {
+      indices.push_back(ranked[i].second);
+    }
+
+    const double before_of = grid_graph_.getTotalOverflow();
+    const size_t accepted = routeMazeCandidates(indices, timing_params, /*cleanup=*/true, /*accept_length_ratio=*/1.15,
+                                                "Timing S3 reroute");
+    const double after_of = grid_graph_.getTotalOverflow();
+    RTLOG.info(Loc::current(), "TimingRC S3 reroute round ", round, ": candidates=", pick, ", accepted=", accepted,
+               ", overflow=", before_of, " -> ", after_of, ".");
+    if (accepted == 0) {
+      break;
+    }
+  }
+
+  // Final post-Pass-2 surrogate refresh so cleanupDetourNets() and GRRefinement protect the updated critical paths.
+  RTI.refreshTimingRCContextFromSegments(collectGRTreeSegments(/*all_signal_nets=*/true), /*coords_in_gcell=*/true,
+                                         params_.timing_rc->config.ema_mu);
+  RTLOG.info(Loc::current(), "TimingRC S3 Pass-2 timing-critical reroute completed", monitor.getStatsInfo());
 }
 
 void GlobalRouter::cleanupDetourNets()

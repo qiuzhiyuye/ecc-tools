@@ -550,7 +550,7 @@ double computeLayerAssignerTimingCost(double length_um, double r_layer_ohm_per_u
 double computeSpaceRouterWireCost(double base_wire_cost, double length_um, double r_layer_ohm_per_um,
                                   double c_layer_pf_per_um, double r0_ohm_per_um, double c0_pf_per_um,
                                   double g_r_net, double g_c_net, double gamma, bool eq27_mode,
-                                  double power_gc_direct_cost_per_pf)
+                                  double power_gc_direct_cost_per_pf, bool gradient_gated_eq27)
 {
   const bool timing_active = std::isfinite(gamma) && gamma > 0.0
                              && ((std::isfinite(g_r_net) && g_r_net > 0.0) || (std::isfinite(g_c_net) && g_c_net > 0.0));
@@ -574,7 +574,16 @@ double computeSpaceRouterWireCost(double base_wire_cost, double length_um, doubl
     const double den = (timing_active ? gamma * (gr * r0_ohm_per_um + gc * c0_pf_per_um) : 0.0)
                        + (power_active ? power_gc_direct_cost_per_pf * c0_pf_per_um : 0.0);
     const double rc_ratio = (den > 0.0 && std::isfinite(num / den)) ? (num / den) : 1.0;
-    const double total = base_wire_cost * rc_ratio + timing_term + power_term;
+    double rc_ratio_eff = rc_ratio;
+    if (gradient_gated_eq27) {
+      const double timing_r0 = den * length_um;
+      const double denom_gate = timing_r0 + 0.005 * std::max(1e-6, base_wire_cost);
+      const double gate = (std::isfinite(timing_r0) && timing_r0 > 0.0 && denom_gate > 0.0)
+                              ? std::clamp(timing_r0 / denom_gate, 0.0, 1.0)
+                              : 0.0;
+      rc_ratio_eff = (1.0 - gate) * 1.0 + gate * rc_ratio;
+    }
+    const double total = base_wire_cost * rc_ratio_eff + timing_term + power_term;
     return (std::isfinite(total) && total >= 0.0) ? total : base_wire_cost;
   }
 
@@ -603,6 +612,174 @@ double computeSpaceRouterMinLayerFactor(const std::vector<std::pair<double, doub
     }
   }
   return std::clamp(min_factor, 1e-6, 1.0);
+}
+
+SurrogatePropagationResult propagateSurrogateGraphSlacks(const SurrogateTimingData& surrogate,
+                                                         const std::unordered_map<int32_t, NetRoutedElmore>& net_elmore_map,
+                                                         bool include_slew_coupling)
+{
+  SurrogatePropagationResult res;
+  res.updated_graph = surrogate.base_graph;
+  auto& verts = res.updated_graph.vertices;
+  const size_t n = verts.size();
+  if (n == 0 || surrogate.topo_order.empty()) {
+    return res;
+  }
+
+  std::vector<double> at_new(n, std::numeric_limits<double>::quiet_NaN());
+  std::vector<double> dslew_new(n, 0.0);
+  std::vector<double> net_edge_extra_ns(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    at_new[i] = verts[i].base_at_ns;
+  }
+
+  // Forward topological propagation of routed Elmore + NLDM load/slew incremental delays.
+  for (int32_t vid : surrogate.topo_order) {
+    const size_t v = static_cast<size_t>(vid);
+    const auto& vert = verts[v];
+    if (vert.is_clock || vert.is_const || vert.parents.empty()) {
+      continue;
+    }
+
+    if (vert.incoming_kind == VertexEdgeKind::kNet) {
+      const size_t u = static_cast<size_t>(vert.parents[0]);
+      double drv_delay_ns = 0.0;
+      double drv_slew_ns = 0.0;
+      double wire_elmore_ns = 0.0;
+      if (vert.net_idx >= 0) {
+        if (auto eit = net_elmore_map.find(vert.net_idx); eit != net_elmore_map.end()) {
+          const auto& el = eit->second;
+          if (auto mit = surrogate.net_meta.find(vert.net_idx); mit != surrogate.net_meta.end()) {
+            const auto& meta = mit->second;
+            if (el.total_wire_cap_pf > 0.0) {
+              drv_delay_ns = std::clamp(meta.driver_rd_ohm * el.total_wire_cap_pf * 1e-3, 0.0, 2.5);
+              if (include_slew_coupling && meta.driver_kappa_s_ohm > 0.0) {
+                drv_slew_ns = std::clamp(meta.driver_kappa_s_ohm * el.total_wire_cap_pf * 1e-3, 0.0, 2.5);
+              }
+            }
+          }
+          for (const auto& [pid, ens] : el.sink_elmore_ns) {
+            if (pid == vert.pin_idx) {
+              wire_elmore_ns = std::clamp(ens, 0.0, 2.5);
+              break;
+            }
+          }
+        }
+      }
+      const double extra_ns = drv_delay_ns + wire_elmore_ns;
+      net_edge_extra_ns[v] = extra_ns;
+      const double d0 = (!vert.parent_base_delay_ns.empty() && std::isfinite(vert.parent_base_delay_ns[0]))
+                            ? vert.parent_base_delay_ns[0]
+                            : 0.0;
+      if (std::isfinite(at_new[u])) {
+        const double cand = at_new[u] + d0 + extra_ns;
+        at_new[v] = std::isfinite(at_new[v]) ? std::max(at_new[v], cand) : cand;
+      }
+      const double wire_slew_ns = include_slew_coupling ? (1.5 * wire_elmore_ns) : 0.0;
+      dslew_new[v] = std::clamp(dslew_new[u] + drv_slew_ns + wire_slew_ns, 0.0, 10.0);
+    } else if (vert.incoming_kind == VertexEdgeKind::kLatchTransparent) {
+      const size_t u = static_cast<size_t>(vert.parents[0]);
+      const double d0 = (!vert.parent_base_delay_ns.empty() && std::isfinite(vert.parent_base_delay_ns[0]))
+                            ? vert.parent_base_delay_ns[0]
+                            : 0.0;
+      const double eta = (include_slew_coupling && !vert.parent_eta_s.empty() && std::isfinite(vert.parent_eta_s[0]))
+                             ? std::clamp(vert.parent_eta_s[0], 0.0, 2.0)
+                             : 0.0;
+      const double gam = (include_slew_coupling && !vert.parent_gamma_s.empty() && std::isfinite(vert.parent_gamma_s[0]))
+                             ? std::clamp(vert.parent_gamma_s[0], 0.0, 1.0)
+                             : 1.0;
+      if (std::isfinite(at_new[u])) {
+        const double cand = at_new[u] + d0 + eta * dslew_new[u];
+        at_new[v] = std::isfinite(at_new[v]) ? std::max(at_new[v], cand) : cand;
+      }
+      dslew_new[v] = std::clamp(gam * dslew_new[u], 0.0, 10.0);
+    } else if (vert.incoming_kind == VertexEdgeKind::kCell) {
+      double best_at = at_new[v];
+      double best_dslew = 0.0;
+      for (size_t k = 0; k < vert.parents.size(); ++k) {
+        const size_t u = static_cast<size_t>(vert.parents[k]);
+        if (!std::isfinite(at_new[u])) {
+          continue;
+        }
+        const double d0 = (k < vert.parent_base_delay_ns.size() && std::isfinite(vert.parent_base_delay_ns[k]))
+                              ? vert.parent_base_delay_ns[k]
+                              : 0.0;
+        const double eta = (include_slew_coupling && k < vert.parent_eta_s.size() && std::isfinite(vert.parent_eta_s[k]))
+                               ? std::clamp(vert.parent_eta_s[k], 0.0, 2.0)
+                               : 0.0;
+        const double gam = (include_slew_coupling && k < vert.parent_gamma_s.size() && std::isfinite(vert.parent_gamma_s[k]))
+                               ? std::clamp(vert.parent_gamma_s[k], 0.0, 1.0)
+                               : 0.0;
+        const double cand = at_new[u] + d0 + eta * dslew_new[u];
+        if (!std::isfinite(best_at) || cand > best_at) {
+          best_at = cand;
+          best_dslew = gam * dslew_new[u];
+        }
+      }
+      at_new[v] = best_at;
+      dslew_new[v] = std::clamp(best_dslew, 0.0, 10.0);
+    }
+  }
+
+  // Backward topological propagation of required arrival times (RAT) so internal cell gates
+  // also get exact post-route slacks for softmax path-switching in computeInterNetGradients().
+  std::vector<double> rat_new(n, std::numeric_limits<double>::infinity());
+  for (size_t i = 0; i < n; ++i) {
+    if (verts[i].is_end && !verts[i].is_clock && !verts[i].is_const && std::isfinite(verts[i].base_rat_ns)) {
+      rat_new[i] = verts[i].base_rat_ns;
+    }
+  }
+  for (auto it = surrogate.topo_order.rbegin(); it != surrogate.topo_order.rend(); ++it) {
+    const size_t v = static_cast<size_t>(*it);
+    if (!std::isfinite(rat_new[v])) {
+      continue;
+    }
+    const auto& vert = verts[v];
+    if (vert.parents.empty()) {
+      continue;
+    }
+    if (vert.incoming_kind == VertexEdgeKind::kNet) {
+      const size_t u = static_cast<size_t>(vert.parents[0]);
+      const double d0 = (!vert.parent_base_delay_ns.empty() && std::isfinite(vert.parent_base_delay_ns[0]))
+                            ? vert.parent_base_delay_ns[0]
+                            : 0.0;
+      rat_new[u] = std::min(rat_new[u], rat_new[v] - (d0 + net_edge_extra_ns[v]));
+    } else if (vert.incoming_kind == VertexEdgeKind::kLatchTransparent || vert.incoming_kind == VertexEdgeKind::kCell) {
+      for (size_t k = 0; k < vert.parents.size(); ++k) {
+        const size_t u = static_cast<size_t>(vert.parents[k]);
+        const double d0 = (k < vert.parent_base_delay_ns.size() && std::isfinite(vert.parent_base_delay_ns[k]))
+                              ? vert.parent_base_delay_ns[k]
+                              : 0.0;
+        const double eta = (include_slew_coupling && k < vert.parent_eta_s.size() && std::isfinite(vert.parent_eta_s[k]))
+                               ? std::clamp(vert.parent_eta_s[k], 0.0, 2.0)
+                               : 0.0;
+        rat_new[u] = std::min(rat_new[u], rat_new[v] - (d0 + eta * dslew_new[u]));
+      }
+    }
+  }
+
+  double worst_slack = std::numeric_limits<double>::infinity();
+  double tns_sum = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::isfinite(rat_new[i]) && std::isfinite(at_new[i])) {
+      verts[i].slack_ns = rat_new[i] - at_new[i];
+    }
+    if (verts[i].is_end && !verts[i].is_clock && !verts[i].is_const && std::isfinite(verts[i].slack_ns)) {
+      ++res.finite_endpoints;
+      if (verts[i].slack_ns < worst_slack) {
+        worst_slack = verts[i].slack_ns;
+      }
+      if (verts[i].slack_ns < 0.0) {
+        ++res.negative_endpoints;
+        tns_sum += verts[i].slack_ns;
+      }
+    }
+  }
+  res.propagated_nets = net_elmore_map.size();
+  res.worst_slack_ns = std::isfinite(worst_slack) ? worst_slack : 0.0;
+  res.wns_ns = std::min(0.0, res.worst_slack_ns);
+  res.tns_ns = tns_sum;
+  return res;
 }
 
 void blendTimingRCContext(const TimingRCContext& prev, TimingRCContext& curr, double mu)
@@ -677,7 +854,7 @@ void blendTimingRCContext(const TimingRCContext& prev, TimingRCContext& curr, do
       curr.net_data_map.emplace(net_idx, std::move(decayed));
     }
   }
-  curr.ready = !curr.net_data_map.empty();
+  curr.ready = !curr.net_data_map.empty() || (curr.config.sr_refresh && curr.surrogate != nullptr);
 }
 
 }  // namespace irt::timing_rc

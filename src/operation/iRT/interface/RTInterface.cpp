@@ -3186,15 +3186,40 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
     out.is_const = false;
 
     double slack_ns = std::numeric_limits<double>::infinity();
+    double base_at_ns = std::numeric_limits<double>::quiet_NaN();
     if (std::isfinite(p.max_rise_rat_ps) && std::isfinite(p.max_rise_aat_ps)
         && p.max_rise_rat_ps < kValidRatLimitPs && p.max_rise_aat_ps > kValidAatLimitPs) {
-      slack_ns = std::min(slack_ns, (p.max_rise_rat_ps - p.max_rise_aat_ps) * 1e-3);
+      const double s = (p.max_rise_rat_ps - p.max_rise_aat_ps) * 1e-3;
+      if (s < slack_ns) {
+        slack_ns = s;
+        base_at_ns = p.max_rise_aat_ps * 1e-3;
+      }
     }
     if (std::isfinite(p.max_fall_rat_ps) && std::isfinite(p.max_fall_aat_ps)
         && p.max_fall_rat_ps < kValidRatLimitPs && p.max_fall_aat_ps > kValidAatLimitPs) {
-      slack_ns = std::min(slack_ns, (p.max_fall_rat_ps - p.max_fall_aat_ps) * 1e-3);
+      const double s = (p.max_fall_rat_ps - p.max_fall_aat_ps) * 1e-3;
+      if (s < slack_ns) {
+        slack_ns = s;
+        base_at_ns = p.max_fall_aat_ps * 1e-3;
+      }
+    }
+    if (!std::isfinite(base_at_ns)) {
+      double max_aat = -std::numeric_limits<double>::infinity();
+      if (std::isfinite(p.max_rise_aat_ps) && p.max_rise_aat_ps > kValidAatLimitPs) {
+        max_aat = std::max(max_aat, p.max_rise_aat_ps * 1e-3);
+      }
+      if (std::isfinite(p.max_fall_aat_ps) && p.max_fall_aat_ps > kValidAatLimitPs) {
+        max_aat = std::max(max_aat, p.max_fall_aat_ps * 1e-3);
+      }
+      if (std::isfinite(max_aat)) {
+        base_at_ns = max_aat;
+      }
     }
     out.slack_ns = slack_ns;
+    out.base_at_ns = base_at_ns;
+    out.base_rat_ns = (std::isfinite(base_at_ns) && std::isfinite(slack_ns))
+                          ? (base_at_ns + slack_ns)
+                          : std::numeric_limits<double>::infinity();
 
     for (const auto& variant : normalizePinVariants(p.name)) {
       if (auto it = pin_name_to_net_pin.find(variant); it != pin_name_to_net_pin.end()) {
@@ -3247,16 +3272,40 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
     const std::array<std::pair<const ista::LibertyTableData*, const ista::LibertyTableData*>, 2> pairs{
         {{&lib_arc.rise_delay, &lib_arc.rise_slew}, {&lib_arc.fall_delay, &lib_arc.fall_slew}}};
     for (const auto& [d_tbl, s_tbl] : pairs) {
-      const double d0 = timing_rc::evalNLDMTable2D(d_tbl->axes, d_tbl->values, slew_ps, load_pf);
-      const double d1 = timing_rc::evalNLDMTable2D(d_tbl->axes, d_tbl->values, slew_ps + ds_ps, load_pf);
-      if (std::isfinite(d0) && std::isfinite(d1)) {
-        max_eta = std::max(max_eta, std::clamp((d1 - d0) / ds_ps, 0.0, 2.0));
-      }
-      const double s0 = timing_rc::evalNLDMTable2D(s_tbl->axes, s_tbl->values, slew_ps, load_pf);
-      const double s1 = timing_rc::evalNLDMTable2D(s_tbl->axes, s_tbl->values, slew_ps + ds_ps, load_pf);
-      if (std::isfinite(s0) && std::isfinite(s1)) {
-        max_gamma = std::max(max_gamma, std::clamp((s1 - s0) / ds_ps, 0.0, 1.0));
-      }
+      auto evalSlewSlope = [&](const ista::LibertyTableData* tbl, double hi_cap) -> double {
+        if (tbl == nullptr || tbl->values.empty()) {
+          return 0.0;
+        }
+        double q_slew = slew_ps;
+        double dq = ds_ps;
+        double q_load = load_pf;
+        if (tbl->axes.size() >= 2 && !tbl->axes[1].empty()) {
+          q_load = std::clamp(q_load, tbl->axes[1].front(), tbl->axes[1].back());
+        }
+        if (tbl->axes.size() >= 1 && tbl->axes[0].size() >= 2) {
+          const auto& s_ax = tbl->axes[0];
+          const double s_hi = s_ax.back();
+          const double s_lo = s_ax.front();
+          const double last_span = std::max(1e-3, s_ax[s_ax.size() - 1] - s_ax[s_ax.size() - 2]);
+          if (q_slew >= s_hi) {
+            dq = std::min(ds_ps, 0.5 * last_span);
+            q_slew = s_hi - dq;
+          } else if (q_slew < s_lo) {
+            dq = std::min(ds_ps, 0.5 * std::max(1e-3, s_ax[1] - s_lo));
+            q_slew = s_lo;
+          } else if (q_slew + dq > s_hi) {
+            dq = std::max(1e-3, s_hi - q_slew);
+          }
+        }
+        const double v0 = timing_rc::evalNLDMTable2D(tbl->axes, tbl->values, q_slew, q_load);
+        const double v1 = timing_rc::evalNLDMTable2D(tbl->axes, tbl->values, q_slew + dq, q_load);
+        if (std::isfinite(v0) && std::isfinite(v1) && dq > 0.0) {
+          return std::clamp((v1 - v0) / dq, 0.0, hi_cap);
+        }
+        return 0.0;
+      };
+      max_eta = std::max(max_eta, evalSlewSlope(d_tbl, 2.0));
+      max_gamma = std::max(max_gamma, evalSlewSlope(s_tbl, 1.0));
     }
     return {max_eta, max_gamma};
   };
@@ -3286,10 +3335,28 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
       }
     }
 
+    struct ParentArcInfo
+    {
+      double eta = 0.0;
+      double gam = 0.0;
+      double base_delay_ns = 0.0;
+    };
+    auto computeEffectiveArcDelayNs = [&](int32_t src_vid, double delay_max_ps) -> double {
+      const double raw_ns = (std::isfinite(delay_max_ps) && delay_max_ps > 0.0) ? (delay_max_ps * 1e-3) : 0.0;
+      const double at_u = graph_in.vertices[static_cast<size_t>(src_vid)].base_at_ns;
+      const double at_v = out.base_at_ns;
+      if (std::isfinite(at_u) && std::isfinite(at_v)) {
+        const double diff = at_v - at_u;
+        return (diff >= 0.0) ? std::min(raw_ns, diff) : 0.0;
+      }
+      return raw_ns;
+    };
+
     int32_t net_parent = -1;
+    double net_base_delay_ns = 0.0;
     int32_t latch_parent = -1;
-    std::pair<double, double> latch_jac{0.0, 1.0};
-    std::map<int32_t, std::pair<double, double>> cell_parent_jac;
+    ParentArcInfo latch_info{0.0, 1.0, 0.0};
+    std::map<int32_t, ParentArcInfo> cell_parent_info;
 
     for (size_t ai : incoming_arcs[v]) {
       const auto& arc = td.graph_arcs[ai];
@@ -3306,6 +3373,7 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
       }
       if (arc.arc_type == 2) {  // ArcType::kNet
         net_parent = src_vid;
+        net_base_delay_ns = computeEffectiveArcDelayNs(src_vid, arc.delay_max_ps);
         break;
       }
       if (arc.arc_type == 1) {  // ArcType::kCell
@@ -3324,18 +3392,22 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
           const double arr_q = std::max(vp.max_rise_aat_ps, vp.max_fall_aat_ps);
           if (std::isfinite(arr_d) && std::isfinite(arr_q) && arr_q <= arr_d + arc.delay_max_ps + 1e-2) {
             latch_parent = src_vid;
+            latch_info.base_delay_ns = computeEffectiveArcDelayNs(src_vid, arc.delay_max_ps);
             if (extract_slew_jac) {
-              latch_jac = queryNLDMSlewJacobian(arc, src_vid, v_load_pf);
+              auto [eta, gam] = queryNLDMSlewJacobian(arc, src_vid, v_load_pf);
+              latch_info.eta = eta;
+              latch_info.gam = gam;
             }
             ++latch_transparent_cnt;
           }
           continue;
         }
-        auto& slot = cell_parent_jac[src_vid];
+        auto& slot = cell_parent_info[src_vid];
+        slot.base_delay_ns = std::max(slot.base_delay_ns, computeEffectiveArcDelayNs(src_vid, arc.delay_max_ps));
         if (extract_slew_jac) {
           auto [eta, gam] = queryNLDMSlewJacobian(arc, src_vid, v_load_pf);
-          slot.first = std::max(slot.first, eta);
-          slot.second = std::max(slot.second, gam);
+          slot.eta = std::max(slot.eta, eta);
+          slot.gam = std::max(slot.gam, gam);
         }
       }
     }
@@ -3343,25 +3415,29 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
     if (net_parent >= 0) {
       out.incoming_kind = timing_rc::VertexEdgeKind::kNet;
       out.parents = {net_parent};
+      out.parent_base_delay_ns = {net_base_delay_ns};
     } else if (latch_parent >= 0) {
       out.incoming_kind = timing_rc::VertexEdgeKind::kLatchTransparent;
       out.parents = {latch_parent};
+      out.parent_base_delay_ns = {latch_info.base_delay_ns};
       if (extract_slew_jac) {
-        out.parent_eta_s = {latch_jac.first};
-        out.parent_gamma_s = {latch_jac.second};
+        out.parent_eta_s = {latch_info.eta};
+        out.parent_gamma_s = {latch_info.gam};
       }
-    } else if (!cell_parent_jac.empty()) {
+    } else if (!cell_parent_info.empty()) {
       out.incoming_kind = timing_rc::VertexEdgeKind::kCell;
-      out.parents.reserve(cell_parent_jac.size());
+      out.parents.reserve(cell_parent_info.size());
+      out.parent_base_delay_ns.reserve(cell_parent_info.size());
       if (extract_slew_jac) {
-        out.parent_eta_s.reserve(cell_parent_jac.size());
-        out.parent_gamma_s.reserve(cell_parent_jac.size());
+        out.parent_eta_s.reserve(cell_parent_info.size());
+        out.parent_gamma_s.reserve(cell_parent_info.size());
       }
-      for (const auto& [pid, jac] : cell_parent_jac) {
+      for (const auto& [pid, info] : cell_parent_info) {
         out.parents.push_back(pid);
+        out.parent_base_delay_ns.push_back(info.base_delay_ns);
         if (extract_slew_jac) {
-          out.parent_eta_s.push_back(jac.first);
-          out.parent_gamma_s.push_back(jac.second);
+          out.parent_eta_s.push_back(info.eta);
+          out.parent_gamma_s.push_back(info.gam);
         }
       }
     }
@@ -3410,6 +3486,86 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
                ", latch_borrow=", latch_transparent_cnt,
                ", skipped_cycles=", ctx.inter_net_audit.skipped_cycle_vertices, ".");
   }
+
+  // Helper: evaluate driver Rd (dDelay/dC_load) and S2 kappa_s (dSlew/dC_load) from NLDM tables.
+  auto queryDriverNLDM = [&](int32_t net_idx, double total_pin_cap_pf, bool need_rd, bool need_kappa_s) -> std::pair<double, double> {
+    if (!need_rd && !need_kappa_s) {
+      return {0.0, 0.0};
+    }
+    auto dit = net_idx_to_sta_driver.find(net_idx);
+    if (dit == net_idx_to_sta_driver.end()) {
+      return {0.0, 0.0};
+    }
+    const int32_t drv_vid = dit->second;
+    const double load_pf = std::max(1e-4, total_pin_cap_pf);
+    const double step_pf = std::max(1e-4, 0.05 * load_pf);
+    double max_rd = 0.0;
+    double max_kappa_s = 0.0;
+    for (size_t ai : incoming_arcs[static_cast<size_t>(drv_vid)]) {
+      const auto& arc = td.graph_arcs[ai];
+      if (arc.arc_type != 1 || arc.library_cell.empty() || arc.library_arc_id < 0) {
+        continue;
+      }
+      auto cit = lib_cell_map.find(arc.library_cell);
+      if (cit == lib_cell_map.end() || static_cast<size_t>(arc.library_arc_id) >= cit->second->arcs.size()) {
+        continue;
+      }
+      auto src_it = sta_pin_to_vid.find(arc.source_pin);
+      if (src_it == sta_pin_to_vid.end()) {
+        continue;
+      }
+      const auto& lib_arc = cit->second->arcs[static_cast<size_t>(arc.library_arc_id)];
+      const auto& sp = td.pins[static_cast<size_t>(src_it->second)];
+      const double slew_ps = std::max(0.1, std::max(sp.max_rise_slew_ps, sp.max_fall_slew_ps));
+      const std::array<std::pair<const ista::LibertyTableData*, const ista::LibertyTableData*>, 2> pairs{
+          {{&lib_arc.rise_delay, &lib_arc.rise_slew}, {&lib_arc.fall_delay, &lib_arc.fall_slew}}};
+      for (const auto& [d_tbl, s_tbl] : pairs) {
+        auto evalCapSlope = [&](const ista::LibertyTableData* tbl) -> double {
+          if (tbl == nullptr || tbl->values.empty()) {
+            return 0.0;
+          }
+          double q_slew = slew_ps;
+          double q_load = load_pf;
+          double dq = step_pf;
+          if (tbl->axes.size() >= 1 && !tbl->axes[0].empty()) {
+            q_slew = std::clamp(q_slew, tbl->axes[0].front(), tbl->axes[0].back());
+          }
+          if (tbl->axes.size() >= 2 && tbl->axes[1].size() >= 2) {
+            const auto& c_ax = tbl->axes[1];
+            const double c_hi = c_ax.back();
+            const double c_lo = c_ax.front();
+            const double last_span = std::max(1e-6, c_ax[c_ax.size() - 1] - c_ax[c_ax.size() - 2]);
+            if (q_load >= c_hi) {
+              // Beyond table upper bound: use exact linear-extrapolation slope on the top interval.
+              dq = std::min(step_pf, 0.5 * last_span);
+              q_load = c_hi - dq;
+            } else if (q_load < c_lo) {
+              dq = std::min(step_pf, 0.5 * std::max(1e-6, c_ax[1] - c_lo));
+              q_load = c_lo;
+            } else if (q_load + dq > c_hi) {
+              dq = std::max(1e-6, c_hi - q_load);
+            }
+          }
+          const double v0 = timing_rc::evalNLDMTable2D(tbl->axes, tbl->values, q_slew, q_load);
+          const double v1 = timing_rc::evalNLDMTable2D(tbl->axes, tbl->values, q_slew, q_load + dq);
+          if (std::isfinite(v0) && std::isfinite(v1) && dq > 0.0) {
+            const double slope = (v1 - v0) / dq;
+            if (std::isfinite(slope) && slope > 0.0) {
+              return std::min(slope, 50000.0);
+            }
+          }
+          return 0.0;
+        };
+        if (need_rd) {
+          max_rd = std::max(max_rd, evalCapSlope(d_tbl));
+        }
+        if (need_kappa_s) {
+          max_kappa_s = std::max(max_kappa_s, evalCapSlope(s_tbl));
+        }
+      }
+    }
+    return {need_rd ? max_rd : 0.0, need_kappa_s ? max_kappa_s : 0.0};
+  };
 
   // 5. Assemble per-net pin caps, driver Rd (dDelay/dC_load), Scheme S2 kappa_s (dSlew/dC_load),
   //    and initial Elmore RC-tree driver-scaled sensitivities (sr_driver_gr, sr_driver_gc).
@@ -3467,59 +3623,10 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
     // Driver cell-delay Rd = dDelay/dC_load [ps/pF = ohm] and S2 kappa_s = dSlew/dC_load [ps/pF = ohm].
     const bool need_rd = include_driver_rd && nd.total_weight > 0.0;
     const bool need_kappa_s = rc_config.enable_slew_adjoint && rc_config.cell_slew_scale > 0.0 && nd.slew_weight > 0.0;
-    if (need_rd || need_kappa_s) {
-      if (auto dit = net_idx_to_sta_driver.find(net_idx); dit != net_idx_to_sta_driver.end()) {
-        const int32_t drv_vid = dit->second;
-        const double load_pf = std::max(1e-4, total_pin_cap_pf);
-        const double step_pf = std::max(1e-4, 0.05 * load_pf);
-        double max_rd = 0.0;
-        double max_kappa_s = 0.0;
-        for (size_t ai : incoming_arcs[static_cast<size_t>(drv_vid)]) {
-          const auto& arc = td.graph_arcs[ai];
-          if (arc.arc_type != 1 || arc.library_cell.empty() || arc.library_arc_id < 0) {
-            continue;
-          }
-          auto cit = lib_cell_map.find(arc.library_cell);
-          if (cit == lib_cell_map.end() || static_cast<size_t>(arc.library_arc_id) >= cit->second->arcs.size()) {
-            continue;
-          }
-          auto src_it = sta_pin_to_vid.find(arc.source_pin);
-          if (src_it == sta_pin_to_vid.end()) {
-            continue;
-          }
-          const auto& lib_arc = cit->second->arcs[static_cast<size_t>(arc.library_arc_id)];
-          const auto& sp = td.pins[static_cast<size_t>(src_it->second)];
-          const double slew_ps = std::max(0.1, std::max(sp.max_rise_slew_ps, sp.max_fall_slew_ps));
-          const std::array<std::pair<const ista::LibertyTableData*, const ista::LibertyTableData*>, 2> pairs{
-              {{&lib_arc.rise_delay, &lib_arc.rise_slew}, {&lib_arc.fall_delay, &lib_arc.fall_slew}}};
-          for (const auto& [d_tbl, s_tbl] : pairs) {
-            if (need_rd) {
-              const double d0 = timing_rc::evalNLDMTable2D(d_tbl->axes, d_tbl->values, slew_ps, load_pf);
-              const double d1 = timing_rc::evalNLDMTable2D(d_tbl->axes, d_tbl->values, slew_ps, load_pf + step_pf);
-              if (std::isfinite(d0) && std::isfinite(d1)) {
-                const double slope = (d1 - d0) / step_pf;
-                if (std::isfinite(slope) && slope > max_rd) {
-                  max_rd = std::min(slope, 50000.0);
-                }
-              }
-            }
-            if (need_kappa_s) {
-              const double s0 = timing_rc::evalNLDMTable2D(s_tbl->axes, s_tbl->values, slew_ps, load_pf);
-              const double s1 = timing_rc::evalNLDMTable2D(s_tbl->axes, s_tbl->values, slew_ps, load_pf + step_pf);
-              if (std::isfinite(s0) && std::isfinite(s1)) {
-                const double k_slope = (s1 - s0) / step_pf;
-                if (std::isfinite(k_slope) && k_slope > max_kappa_s) {
-                  max_kappa_s = std::min(k_slope, 50000.0);
-                }
-              }
-            }
-          }
-        }
-        nd.driver_rd_ohm = need_rd ? max_rd : 0.0;
-        nd.driver_kappa_s_ohm = need_kappa_s ? max_kappa_s : 0.0;
-        nd.extra_slew_gc_ohm = need_kappa_s ? (rc_config.cell_slew_scale * nd.slew_weight * nd.driver_kappa_s_ohm) : 0.0;
-      }
-    }
+    auto [max_rd, max_kappa_s] = queryDriverNLDM(net_idx, total_pin_cap_pf, need_rd, need_kappa_s);
+    nd.driver_rd_ohm = max_rd;
+    nd.driver_kappa_s_ohm = max_kappa_s;
+    nd.extra_slew_gc_ohm = need_kappa_s ? (rc_config.cell_slew_scale * nd.slew_weight * nd.driver_kappa_s_ohm) : 0.0;
 
     // Seed initial net-level (sr_driver_gr, sr_driver_gc) via star RC tree over pin access points.
     auto& pins = rt_net.get_pin_list();
@@ -3564,8 +3671,77 @@ timing_rc::TimingRCContext RTInterface::buildTimingRCContext(const timing_rc::Ti
     ctx.net_data_map.emplace(net_idx, std::move(nd));
   }
 
-  ctx.ready = !ctx.net_data_map.empty();
+  // 6. Save compact STA-free surrogate timing DAG + per-net NLDM metadata when Scheme S3 refresh is enabled.
+  if (timing_enabled && rc_config.sr_refresh && !graph_in.vertices.empty()) {
+    auto surrogate = std::make_shared<timing_rc::SurrogateTimingData>();
+    const size_t n_verts = graph_in.vertices.size();
+    std::vector<std::vector<int32_t>> children(n_verts);
+    std::vector<uint32_t> indeg(n_verts, 0);
+    for (size_t v = 0; v < n_verts; ++v) {
+      indeg[v] = static_cast<uint32_t>(graph_in.vertices[v].parents.size());
+      for (int32_t u : graph_in.vertices[v].parents) {
+        if (u >= 0 && static_cast<size_t>(u) < n_verts) {
+          children[static_cast<size_t>(u)].push_back(static_cast<int32_t>(v));
+        }
+      }
+    }
+    surrogate->topo_order.reserve(n_verts);
+    for (size_t i = 0; i < n_verts; ++i) {
+      if (indeg[i] == 0) {
+        surrogate->topo_order.push_back(static_cast<int32_t>(i));
+      }
+    }
+    for (size_t head = 0; head < surrogate->topo_order.size(); ++head) {
+      const int32_t u = surrogate->topo_order[head];
+      for (int32_t v : children[static_cast<size_t>(u)]) {
+        if (--indeg[static_cast<size_t>(v)] == 0) {
+          surrogate->topo_order.push_back(v);
+        }
+      }
+    }
+
+    surrogate->net_meta.reserve(rt_net_list.size());
+    const bool want_kappa = rc_config.enable_slew_adjoint;
+    for (Net& rt_net : rt_net_list) {
+      if (rt_net.get_connect_type() == ConnectType::kClock || rt_net.get_pin_list().size() < 2) {
+        continue;
+      }
+      const int32_t net_idx = rt_net.get_net_idx();
+      timing_rc::SurrogateNetMeta meta;
+      for (Pin& pin : rt_net.get_pin_list()) {
+        if (pin.get_is_driven()) {
+          meta.driver_pin_idx = pin.get_pin_idx();
+          break;
+        }
+      }
+      double total_pin_cap_pf = 0.0;
+      if (auto lit = net_idx_to_sta_loads.find(net_idx); lit != net_idx_to_sta_loads.end()) {
+        meta.pin_caps_pf.reserve(lit->second.size());
+        for (int32_t vid : lit->second) {
+          const auto& lp = td.pins[static_cast<size_t>(vid)];
+          const double cap = std::max({lp.capacitance_pf, lp.rise_capacitance_pf, lp.fall_capacitance_pf});
+          if (std::isfinite(cap) && cap > 0.0) {
+            total_pin_cap_pf += cap;
+            const int32_t pin_idx = graph_in.vertices[static_cast<size_t>(vid)].pin_idx;
+            if (pin_idx >= 0) {
+              meta.pin_caps_pf.emplace_back(pin_idx, cap);
+            }
+          }
+        }
+      }
+      auto [rd, ks] = queryDriverNLDM(net_idx, total_pin_cap_pf, include_driver_rd, want_kappa);
+      meta.driver_rd_ohm = rd;
+      meta.driver_kappa_s_ohm = ks;
+      surrogate->net_meta.emplace(net_idx, std::move(meta));
+    }
+    surrogate->base_graph = std::move(graph_in);
+    ctx.surrogate = std::move(surrogate);
+  }
+
+  ctx.ready = !ctx.net_data_map.empty()
+              || (timing_enabled && rc_config.sr_refresh && ctx.surrogate != nullptr && !ctx.surrogate->base_graph.vertices.empty());
   RTLOG.info(Loc::current(), "TimingRC context ready: active_nets=", ctx.net_data_map.size(),
+             ", surrogate_nets=", (ctx.surrogate ? ctx.surrogate->net_meta.size() : 0),
              ", r0=", ctx.r0_ohm_per_um, " ohm/um, c0=", ctx.c0_pf_per_um,
              " pF/um, sr_min_layer_factor=", ctx.sr_min_layer_factor, ".");
   return ctx;
@@ -3575,16 +3751,22 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
                                                      bool coords_in_gcell, double ema_mu)
 {
   auto& ctx = RTDM.getDatabase().get_timing_rc_context();
-  if (!ctx.ready || ctx.net_data_map.empty()) {
+  if (!ctx.ready) {
+    return;
+  }
+  const bool has_surrogate = ctx.config.sr_refresh && ctx.surrogate != nullptr && !ctx.surrogate->base_graph.vertices.empty();
+  if (!has_surrogate && ctx.net_data_map.empty()) {
     return;
   }
 
   const timing_rc::TimingRCContext prev = ctx;
+  const bool prev_had_nets = !prev.net_data_map.empty();
   auto& rt_net_list = RTDM.getDatabase().get_net_list();
   const int32_t micron_dbu = std::max<int32_t>(1, RTDM.getDatabase().get_micron_dbu());
   auto& gcell_map = RTDM.getDatabase().get_gcell_map();
   const int32_t gx_max = std::max<int32_t>(0, gcell_map.get_x_size() - 1);
   const int32_t gy_max = std::max<int32_t>(0, gcell_map.get_y_size() - 1);
+  constexpr double kDefaultViaROhm = 2.0;
 
   auto segmentLengthUm = [&](const LayerCoord& a, const LayerCoord& b) -> double {
     if (a.get_layer_idx() != b.get_layer_idx()) {
@@ -3598,34 +3780,29 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
     return static_cast<double>(RTUTIL.getManhattanDistance(a.get_planar_coord(), b.get_planar_coord())) / static_cast<double>(micron_dbu);
   };
 
-  size_t refreshed_nets = 0;
-  for (auto& [net_idx, nd] : ctx.net_data_map) {
-    auto sit = net_segments.find(net_idx);
-    if (sit == net_segments.end() || sit->second.empty() || net_idx < 0 || net_idx >= static_cast<int32_t>(rt_net_list.size())) {
-      continue;
-    }
-    Net& rt_net = rt_net_list[static_cast<size_t>(net_idx)];
-    // Build a spanning forest/tree over routed endpoints + pin endpoints so cycles/disconnects cannot fail.
+  struct SpanningRCTree
+  {
+    int32_t n_nodes = 0;
+    int32_t root_id = 0;
+    std::vector<std::pair<int32_t, int32_t>> pin_node_ids;  // (node_id, pin_idx)
+    std::vector<timing_rc::RCTreeEdge> tree_edges;
+    double total_wire_cap_pf = 0.0;
+    bool valid = false;
+  };
+
+  auto buildSpanningTree = [&](Net& rt_net, int32_t driver_pin_idx, const std::vector<Segment<LayerCoord>>& segs) -> SpanningRCTree {
+    SpanningRCTree out;
     std::map<LayerCoord, int32_t, CmpLayerCoordByXASC> coord_to_id;
+    std::vector<LayerCoord> id_to_coord;
     auto getId = [&](const LayerCoord& c) -> int32_t {
-      auto [it, ins] = coord_to_id.emplace(c, static_cast<int32_t>(coord_to_id.size()));
+      auto [it, ins] = coord_to_id.emplace(c, static_cast<int32_t>(id_to_coord.size()));
+      if (ins) {
+        id_to_coord.push_back(c);
+      }
       return it->second;
     };
 
-    int32_t root_id = -1;
-    std::vector<std::pair<int32_t, int32_t>> pin_node_ids;  // (node_id, pin_idx)
-    for (Pin& pin : rt_net.get_pin_list()) {
-      LayerCoord pc = coords_in_gcell ? pin.get_access_point().getGridLayerCoord() : pin.get_access_point().getRealLayerCoord();
-      int32_t nid = getId(pc);
-      pin_node_ids.emplace_back(nid, pin.get_pin_idx());
-      if (pin.get_pin_idx() == nd.driver_pin_idx || (root_id < 0 && pin.get_is_driven())) {
-        root_id = nid;
-      }
-    }
-    if (root_id < 0) {
-      root_id = 0;
-    }
-
+    // 1. Build nodes & edges from routed segments FIRST (matching exportGlobalRouteOutputs topology).
     struct RawEdge
     {
       int32_t a;
@@ -3634,8 +3811,24 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
       double c;
     };
     std::vector<RawEdge> raw_edges;
-    raw_edges.reserve(sit->second.size());
-    for (const auto& seg : sit->second) {
+    raw_edges.reserve(segs.size());
+    for (const auto& seg : segs) {
+      const int32_t l1 = seg.get_first().get_layer_idx();
+      const int32_t l2 = seg.get_second().get_layer_idx();
+      if (l1 != l2 && seg.get_first().get_planar_coord() == seg.get_second().get_planar_coord()) {
+        // Expand multi-layer via stacks into unit-layer hops so intermediate metal junctions connect.
+        const int32_t lo = std::min(l1, l2);
+        const int32_t hi = std::max(l1, l2);
+        const PlanarCoord pc = seg.get_first().get_planar_coord();
+        for (int32_t l = lo; l < hi; ++l) {
+          int32_t u = getId(LayerCoord(pc, l));
+          int32_t v = getId(LayerCoord(pc, l + 1));
+          if (u != v) {
+            raw_edges.push_back({u, v, kDefaultViaROhm, 0.0});
+          }
+        }
+        continue;
+      }
       int32_t u = getId(seg.get_first());
       int32_t v = getId(seg.get_second());
       if (u == v) {
@@ -3643,53 +3836,330 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
       }
       double r_ohm = 0.0;
       double c_pf = 0.0;
-      const int32_t l = seg.get_first().get_layer_idx();
-      if (l == seg.get_second().get_layer_idx() && l >= 0 && static_cast<size_t>(l) < ctx.layer_rc.size()) {
+      if (l1 == l2 && l1 >= 0 && static_cast<size_t>(l1) < ctx.layer_rc.size()) {
         const double len_um = segmentLengthUm(seg.get_first(), seg.get_second());
-        const auto [rl, cl] = ctx.layer_rc[static_cast<size_t>(l)];
+        const auto [rl, cl] = ctx.layer_rc[static_cast<size_t>(l1)];
         r_ohm = len_um * (rl > 0.0 ? rl : ctx.r0_ohm_per_um);
         c_pf = len_um * (cl > 0.0 ? cl : ctx.c0_pf_per_um);
+      } else if (l1 != l2) {
+        r_ohm = static_cast<double>(std::abs(l2 - l1)) * kDefaultViaROhm;
       }
       raw_edges.push_back({u, v, r_ohm, c_pf});
     }
 
-    const int32_t n_nodes = static_cast<int32_t>(coord_to_id.size());
-    if (n_nodes < 2) {
-      continue;
+    const size_t routed_node_count = id_to_coord.size();
+    if (routed_node_count == 0) {
+      return out;
     }
 
-    // Union-Find spanning tree extraction rooted at root_id (guarantees exact tree with n_nodes - 1 edges).
+    // 2. Attach each pin to its exact routed node if present, else its nearest routed node
+    //    (handles pins on metal1 below bottom_routing_layer metal2, or pins along merged GR segments).
+    int32_t root_id = -1;
+    out.pin_node_ids.reserve(rt_net.get_pin_list().size());
+    for (Pin& pin : rt_net.get_pin_list()) {
+      LayerCoord pc = coords_in_gcell ? pin.get_access_point().getGridLayerCoord() : pin.get_access_point().getRealLayerCoord();
+      int32_t nid = -1;
+      if (auto it = coord_to_id.find(pc); it != coord_to_id.end()) {
+        nid = it->second;
+      } else {
+        int32_t best_id = 0;
+        int64_t best_d = std::numeric_limits<int64_t>::max();
+        for (size_t i = 0; i < routed_node_count; ++i) {
+          const auto& c = id_to_coord[i];
+          const int64_t xy_d = std::abs(static_cast<int64_t>(c.get_x()) - static_cast<int64_t>(pc.get_x()))
+                               + std::abs(static_cast<int64_t>(c.get_y()) - static_cast<int64_t>(pc.get_y()));
+          const int64_t l_d = std::abs(static_cast<int64_t>(c.get_layer_idx()) - static_cast<int64_t>(pc.get_layer_idx()));
+          const int64_t d = xy_d * 100 + l_d;
+          if (d < best_d) {
+            best_d = d;
+            best_id = static_cast<int32_t>(i);
+          }
+        }
+        nid = best_id;
+      }
+      out.pin_node_ids.emplace_back(nid, pin.get_pin_idx());
+      if (pin.get_pin_idx() == driver_pin_idx || (root_id < 0 && pin.get_is_driven())) {
+        root_id = nid;
+      }
+    }
+    if (root_id < 0) {
+      root_id = 0;
+    }
+
+    const int32_t n_nodes = static_cast<int32_t>(id_to_coord.size());
+    if (n_nodes < 2) {
+      return out;
+    }
+
     std::vector<int32_t> dsu(static_cast<size_t>(n_nodes));
     std::iota(dsu.begin(), dsu.end(), 0);
     auto findRoot = [&](auto&& self, int32_t x) -> int32_t {
       return dsu[static_cast<size_t>(x)] == x ? x : (dsu[static_cast<size_t>(x)] = self(self, dsu[static_cast<size_t>(x)]));
     };
-    std::vector<timing_rc::RCTreeEdge> tree_edges;
-    tree_edges.reserve(static_cast<size_t>(n_nodes - 1));
+    out.tree_edges.reserve(static_cast<size_t>(n_nodes - 1));
     for (const auto& re : raw_edges) {
       int32_t ra = findRoot(findRoot, re.a);
       int32_t rb = findRoot(findRoot, re.b);
       if (ra != rb) {
         dsu[static_cast<size_t>(ra)] = rb;
-        tree_edges.push_back({re.a, re.b, re.r, re.c});
+        out.tree_edges.push_back({re.a, re.b, re.r, re.c});
+        out.total_wire_cap_pf += re.c;
       }
     }
-    // Bridge any disconnected pin/component to root_id with 0-RC tie so computeTreeGradients always succeeds.
     for (int32_t v = 0; v < n_nodes; ++v) {
       int32_t rv = findRoot(findRoot, v);
       int32_t rr = findRoot(findRoot, root_id);
       if (rv != rr) {
         dsu[static_cast<size_t>(rv)] = rr;
-        tree_edges.push_back({root_id, v, 0.0, 0.0});
+        out.tree_edges.push_back({root_id, v, 0.0, 0.0});
       }
     }
-    if (static_cast<int32_t>(tree_edges.size()) != n_nodes - 1) {
-      continue;
+    if (static_cast<int32_t>(out.tree_edges.size()) != n_nodes - 1) {
+      return out;
+    }
+    out.n_nodes = n_nodes;
+    out.root_id = root_id;
+    out.valid = true;
+    return out;
+  };
+
+  if (has_surrogate) {
+    // True Scheme S3: zero-extra-STA full-DAG forward Elmore+NLDM surrogate slack propagation + adjoint refresh.
+    const auto& surrogate = *ctx.surrogate;
+    std::vector<int32_t> seg_net_ids;
+    seg_net_ids.reserve(net_segments.size());
+    for (const auto& [net_idx, segs] : net_segments) {
+      if (!segs.empty() && net_idx >= 0 && net_idx < static_cast<int32_t>(rt_net_list.size())
+          && surrogate.net_meta.find(net_idx) != surrogate.net_meta.end()) {
+        seg_net_ids.push_back(net_idx);
+      }
     }
 
-    std::vector<double> caps(static_cast<size_t>(n_nodes), 0.0);
-    std::vector<double> weights(static_cast<size_t>(n_nodes), 0.0);
-    for (const auto& [nid, pid] : pin_node_ids) {
+    std::vector<timing_rc::NetRoutedElmore> elmore_results(seg_net_ids.size());
+    std::vector<uint8_t> elmore_ok(seg_net_ids.size(), 0);
+    const int num_threads = std::max(1, RTDM.getConfig().thread_number);
+
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1 && seg_net_ids.size() >= 256)
+    for (size_t idx = 0; idx < seg_net_ids.size(); ++idx) {
+      const int32_t net_idx = seg_net_ids[idx];
+      const auto mit = surrogate.net_meta.find(net_idx);
+      const auto sit = net_segments.find(net_idx);
+      if (mit == surrogate.net_meta.end() || sit == net_segments.end()) {
+        continue;
+      }
+      const auto& meta = mit->second;
+      SpanningRCTree st = buildSpanningTree(rt_net_list[static_cast<size_t>(net_idx)], meta.driver_pin_idx, sit->second);
+      if (!st.valid) {
+        continue;
+      }
+      const size_t n = static_cast<size_t>(st.n_nodes);
+      std::vector<std::vector<std::pair<int32_t, size_t>>> adj(n);
+      for (size_t ei = 0; ei < st.tree_edges.size(); ++ei) {
+        const auto& e = st.tree_edges[ei];
+        adj[static_cast<size_t>(e.a)].emplace_back(e.b, ei);
+        adj[static_cast<size_t>(e.b)].emplace_back(e.a, ei);
+      }
+      std::vector<int32_t> parent(n, -1);
+      std::vector<size_t> in_edge(n, st.tree_edges.size());
+      std::vector<int32_t> order;
+      order.reserve(n);
+      order.push_back(st.root_id);
+      for (size_t h = 0; h < order.size(); ++h) {
+        const int32_t u = order[h];
+        for (const auto& [v, ei] : adj[static_cast<size_t>(u)]) {
+          if (ei == in_edge[static_cast<size_t>(u)]) {
+            continue;
+          }
+          if (v != st.root_id && parent[static_cast<size_t>(v)] == -1) {
+            parent[static_cast<size_t>(v)] = u;
+            in_edge[static_cast<size_t>(v)] = ei;
+            order.push_back(v);
+          }
+        }
+      }
+      if (order.size() != n) {
+        continue;
+      }
+
+      std::vector<double> down_cap(n, 0.0);
+      for (const auto& [nid, pid] : st.pin_node_ids) {
+        for (const auto& [mpid, cap] : meta.pin_caps_pf) {
+          if (mpid == pid) {
+            down_cap[static_cast<size_t>(nid)] += cap;
+            break;
+          }
+        }
+      }
+      for (size_t i = n; i-- > 1;) {
+        const size_t v = static_cast<size_t>(order[i]);
+        const size_t u = static_cast<size_t>(parent[v]);
+        const auto& e = st.tree_edges[in_edge[v]];
+        down_cap[u] += down_cap[v] + e.c_pf;
+      }
+      std::vector<double> elmore_ps(n, 0.0);
+      for (size_t i = 1; i < n; ++i) {
+        const size_t v = static_cast<size_t>(order[i]);
+        const size_t u = static_cast<size_t>(parent[v]);
+        const auto& e = st.tree_edges[in_edge[v]];
+        elmore_ps[v] = elmore_ps[u] + e.r_ohm * (down_cap[v] + 0.5 * e.c_pf);
+      }
+
+      auto& rec = elmore_results[idx];
+      rec.total_wire_cap_pf = st.total_wire_cap_pf;
+      rec.sink_elmore_ns.reserve(st.pin_node_ids.size());
+      for (const auto& [nid, pid] : st.pin_node_ids) {
+        if (pid != meta.driver_pin_idx) {
+          rec.sink_elmore_ns.emplace_back(pid, elmore_ps[static_cast<size_t>(nid)] * 1e-3);
+        }
+      }
+      elmore_ok[idx] = 1;
+    }
+
+    std::unordered_map<int32_t, timing_rc::NetRoutedElmore> net_elmore_map;
+    net_elmore_map.reserve(seg_net_ids.size() * 2 + 16);
+    for (size_t idx = 0; idx < seg_net_ids.size(); ++idx) {
+      if (elmore_ok[idx]) {
+        net_elmore_map.emplace(seg_net_ids[idx], std::move(elmore_results[idx]));
+      }
+    }
+
+    auto prop = timing_rc::propagateSurrogateGraphSlacks(surrogate, net_elmore_map, ctx.config.enable_slew_adjoint);
+
+    timing_rc::TimingRCConfig refresh_cfg = ctx.config;
+    if (prop.negative_endpoints == 0 && prop.finite_endpoints > 0) {
+      refresh_cfg.negative_only_endpoints = false;
+    }
+    auto new_audit = timing_rc::computeInterNetGradients(prop.updated_graph, refresh_cfg);
+    if (!new_audit.valid) {
+      RTLOG.warn(Loc::current(), "TimingRC S3 surrogate adjoint failed: ", new_audit.message);
+      return;
+    }
+
+    std::vector<int32_t> active_ids;
+    {
+      std::set<int32_t> id_set;
+      for (const auto& [nid, _] : new_audit.net_pin_weight) {
+        id_set.insert(nid);
+      }
+      for (const auto& [nid, _] : new_audit.net_slew_weight) {
+        id_set.insert(nid);
+      }
+      active_ids.assign(id_set.begin(), id_set.end());
+    }
+
+    std::vector<timing_rc::NetTimingRCData> rebuilt(active_ids.size());
+    std::vector<uint8_t> rebuilt_ok(active_ids.size(), 0);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads) if (num_threads > 1 && active_ids.size() >= 256)
+    for (size_t i = 0; i < active_ids.size(); ++i) {
+      const int32_t net_idx = active_ids[i];
+      if (net_idx < 0 || net_idx >= static_cast<int32_t>(rt_net_list.size())) {
+        continue;
+      }
+      Net& rt_net = rt_net_list[static_cast<size_t>(net_idx)];
+      if (rt_net.get_connect_type() == ConnectType::kClock) {
+        continue;
+      }
+
+      timing_rc::NetTimingRCData nd;
+      nd.net_idx = net_idx;
+      double total_pin_cap_pf = 0.0;
+      if (auto mit = surrogate.net_meta.find(net_idx); mit != surrogate.net_meta.end()) {
+        const auto& meta = mit->second;
+        nd.driver_pin_idx = meta.driver_pin_idx;
+        nd.driver_rd_ohm = meta.driver_rd_ohm;
+        nd.driver_kappa_s_ohm = meta.driver_kappa_s_ohm;
+        for (const auto& [pid, cap] : meta.pin_caps_pf) {
+          nd.pin_cap_pf[pid] = cap;
+          total_pin_cap_pf += cap;
+        }
+      } else {
+        for (Pin& pin : rt_net.get_pin_list()) {
+          if (pin.get_is_driven()) {
+            nd.driver_pin_idx = pin.get_pin_idx();
+            break;
+          }
+        }
+      }
+      if (auto wit = new_audit.net_pin_weight.find(net_idx); wit != new_audit.net_pin_weight.end()) {
+        nd.pin_weight = wit->second;
+        for (const auto& [_, w] : nd.pin_weight) {
+          nd.total_weight += w;
+        }
+      }
+      if (auto swit = new_audit.net_slew_weight.find(net_idx); swit != new_audit.net_slew_weight.end()) {
+        nd.slew_weight = swit->second;
+      }
+      if (ctx.config.enable_slew_adjoint && ctx.config.cell_slew_scale > 0.0 && nd.slew_weight > 0.0) {
+        nd.extra_slew_gc_ohm = ctx.config.cell_slew_scale * nd.slew_weight * nd.driver_kappa_s_ohm;
+      }
+
+      bool tree_done = false;
+      if (auto sit = net_segments.find(net_idx); sit != net_segments.end() && !sit->second.empty()) {
+        SpanningRCTree st = buildSpanningTree(rt_net, nd.driver_pin_idx, sit->second);
+        if (st.valid) {
+          std::vector<double> caps(static_cast<size_t>(st.n_nodes), 0.0);
+          std::vector<double> weights(static_cast<size_t>(st.n_nodes), 0.0);
+          for (const auto& [nid, pid] : st.pin_node_ids) {
+            if (auto cit = nd.pin_cap_pf.find(pid); cit != nd.pin_cap_pf.end()) {
+              caps[static_cast<size_t>(nid)] += cit->second;
+            }
+            if (auto wit = nd.pin_weight.find(pid); wit != nd.pin_weight.end()) {
+              weights[static_cast<size_t>(nid)] += wit->second;
+            }
+          }
+          try {
+            auto tr = timing_rc::computeTreeGradients(st.n_nodes, st.tree_edges, st.root_id, caps, weights,
+                                                      nd.driver_rd_ohm, nd.power_gc, nd.extra_slew_gc_ohm);
+            nd.sr_driver_gr = tr.driver_gr;
+            nd.sr_driver_gc = tr.driver_gc;
+            tree_done = true;
+          } catch (const std::exception&) {
+          }
+        }
+      }
+      if (!tree_done) {
+        nd.sr_driver_gr = nd.total_weight * total_pin_cap_pf;
+        nd.sr_driver_gc = nd.total_weight * nd.driver_rd_ohm + nd.extra_slew_gc_ohm + nd.power_gc;
+      }
+      rebuilt[i] = std::move(nd);
+      rebuilt_ok[i] = 1;
+    }
+
+    ctx.net_data_map.clear();
+    for (size_t i = 0; i < active_ids.size(); ++i) {
+      if (rebuilt_ok[i]) {
+        ctx.net_data_map.emplace(active_ids[i], std::move(rebuilt[i]));
+      }
+    }
+    ctx.inter_net_audit = std::move(new_audit);
+    ctx.ready = !ctx.net_data_map.empty() || has_surrogate;
+
+    const double eff_mu = prev_had_nets ? ema_mu : 1.0;
+    if (prev_had_nets && eff_mu < 1.0 - 1e-12) {
+      timing_rc::blendTimingRCContext(prev, ctx, eff_mu);
+    }
+    ctx.surrogate = prev.surrogate;
+    RTLOG.info(Loc::current(), "TimingRC S3 surrogate refresh: propagated=", prop.propagated_nets,
+               " nets, surr_WNS=", prop.wns_ns, " ns, surr_TNS=", prop.tns_ns,
+               " ns, neg_ep=", prop.negative_endpoints, ", active_nets=", ctx.net_data_map.size(),
+               ", ema_mu=", eff_mu, ".");
+    return;
+  }
+
+  // Fallback path (DR-only refresh without surrogate graph): update per-net Elmore RC tree sensitivities.
+  size_t refreshed_nets = 0;
+  for (auto& [net_idx, nd] : ctx.net_data_map) {
+    auto sit = net_segments.find(net_idx);
+    if (sit == net_segments.end() || sit->second.empty() || net_idx < 0 || net_idx >= static_cast<int32_t>(rt_net_list.size())) {
+      continue;
+    }
+    SpanningRCTree st = buildSpanningTree(rt_net_list[static_cast<size_t>(net_idx)], nd.driver_pin_idx, sit->second);
+    if (!st.valid) {
+      continue;
+    }
+    std::vector<double> caps(static_cast<size_t>(st.n_nodes), 0.0);
+    std::vector<double> weights(static_cast<size_t>(st.n_nodes), 0.0);
+    for (const auto& [nid, pid] : st.pin_node_ids) {
       if (auto cit = nd.pin_cap_pf.find(pid); cit != nd.pin_cap_pf.end()) {
         caps[static_cast<size_t>(nid)] += cit->second;
       }
@@ -3697,9 +4167,8 @@ void RTInterface::refreshTimingRCContextFromSegments(const std::map<int32_t, std
         weights[static_cast<size_t>(nid)] += wit->second;
       }
     }
-
     try {
-      auto tr = timing_rc::computeTreeGradients(n_nodes, tree_edges, root_id, caps, weights,
+      auto tr = timing_rc::computeTreeGradients(st.n_nodes, st.tree_edges, st.root_id, caps, weights,
                                                 nd.driver_rd_ohm, nd.power_gc, nd.extra_slew_gc_ohm);
       nd.sr_driver_gr = tr.driver_gr;
       nd.sr_driver_gc = tr.driver_gc;

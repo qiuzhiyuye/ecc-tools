@@ -17,8 +17,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -97,6 +100,8 @@ struct TimingVertexInput
 {
   int32_t id = -1;
   double slack_ns = 0.0;  // +inf for unconstrained
+  double base_at_ns = std::numeric_limits<double>::quiet_NaN();
+  double base_rat_ns = std::numeric_limits<double>::infinity();
   bool is_end = false;
   bool is_clock = false;
   bool is_const = false;
@@ -105,6 +110,8 @@ struct TimingVertexInput
   bool is_driver = false;
   VertexEdgeKind incoming_kind = VertexEdgeKind::kNone;
   std::vector<int32_t> parents;
+  // Effective baseline arc delays aligned with `parents` (ns), clamped so zero-wire-RC is an exact identity.
+  std::vector<double> parent_base_delay_ns;
   // Optional coupled NLDM cell-arc Jacobians aligned with `parents` (Scheme S2):
   //   parent_eta_s[k]   = d(delay_cell) / d(slew_in)  >= 0 (dimensionless)
   //   parent_gamma_s[k] = d(slew_out)   / d(slew_in)  in [0, 1] (dimensionless)
@@ -197,11 +204,50 @@ double computeLayerAssignerTimingCost(double length_um, double r_layer_ohm_per_u
 double computeSpaceRouterWireCost(double base_wire_cost, double length_um, double r_layer_ohm_per_um,
                                   double c_layer_pf_per_um, double r0_ohm_per_um, double c0_pf_per_um,
                                   double g_r_net, double g_c_net, double gamma, bool eq27_mode,
-                                  double power_gc_direct_cost_per_pf = 0.0);
+                                  double power_gc_direct_cost_per_pf = 0.0,
+                                  bool gradient_gated_eq27 = false);
 
 double computeSpaceRouterMinLayerFactor(const std::vector<std::pair<double, double>>& layer_rc,
                                         int32_t bottom_layer_idx, int32_t top_layer_idx,
                                         double r0_ohm_per_um, double c0_pf_per_um, bool eq27_mode);
+
+// ------------------------- STA-Free S3 Surrogate Timing Propagation -------------------------
+
+struct SurrogateNetMeta
+{
+  int32_t driver_pin_idx = -1;
+  double driver_rd_ohm = 0.0;
+  double driver_kappa_s_ohm = 0.0;
+  std::vector<std::pair<int32_t, double>> pin_caps_pf;  // (pin_idx, cap_pf)
+};
+
+struct SurrogateTimingData
+{
+  TimingGraphInput base_graph;
+  std::vector<int32_t> topo_order;
+  std::unordered_map<int32_t, SurrogateNetMeta> net_meta;
+};
+
+struct NetRoutedElmore
+{
+  double total_wire_cap_pf = 0.0;
+  std::vector<std::pair<int32_t, double>> sink_elmore_ns;  // (pin_idx, elmore_ns)
+};
+
+struct SurrogatePropagationResult
+{
+  TimingGraphInput updated_graph;
+  size_t propagated_nets = 0;
+  size_t finite_endpoints = 0;
+  size_t negative_endpoints = 0;
+  double worst_slack_ns = 0.0;
+  double wns_ns = 0.0;
+  double tns_ns = 0.0;
+};
+
+SurrogatePropagationResult propagateSurrogateGraphSlacks(const SurrogateTimingData& surrogate,
+                                                         const std::unordered_map<int32_t, NetRoutedElmore>& net_elmore_map,
+                                                         bool include_slew_coupling);
 
 // ------------------------- Frozen Context Shared Across RT Stages -------------------------
 
@@ -235,6 +281,7 @@ struct TimingRCContext
   double sr_min_layer_factor = 1.0;
   InterNetGradientResult inter_net_audit;
   std::map<int32_t, NetTimingRCData> net_data_map;
+  std::shared_ptr<const SurrogateTimingData> surrogate;
   size_t power_nonzero_nets = 0;
   bool ready = false;
 };

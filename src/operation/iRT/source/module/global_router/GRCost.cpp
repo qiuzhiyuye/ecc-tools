@@ -285,10 +285,12 @@ double timingAdjustedEdgeWireCost(const GRGridGraph& grid, const GRNet& net, con
   }
   const auto& nd = it->second;
   const auto& cfg = params.timing_rc->config;
+  const bool gradient_gated_eq27
+      = (cfg.broad_weight > 0.0 || cfg.tau_gate_ns > 0.0 || cfg.enable_slew_adjoint || cfg.sr_refresh);
   return timing_rc::computeSpaceRouterWireCost(base_wire, length_um * amount, r_l, c_l,
                                                params.timing_rc->r0_ohm_per_um, params.timing_rc->c0_pf_per_um,
                                                nd.sr_driver_gr, nd.sr_driver_gc, cfg.gamma, cfg.eq27_wire_cost,
-                                               nd.power_gc_direct);
+                                               nd.power_gc_direct, gradient_gated_eq27);
 }
 
 static double ordinaryEdgeCost(const GRGridGraph& grid, const GRParams& params, const GRWireEdgeId& id, double amount)

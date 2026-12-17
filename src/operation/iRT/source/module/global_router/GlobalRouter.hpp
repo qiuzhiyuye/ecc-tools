@@ -93,6 +93,8 @@ class GlobalRouter
   size_t routeMazeCandidates(const std::vector<size_t>& indices, const GRParams& search_params, bool cleanup, double accept_length_ratio,
                              const std::string& label);
   void fallbackRoute();
+  std::map<int32_t, std::vector<Segment<LayerCoord>>> collectGRTreeSegments(bool all_signal_nets) const;
+  void rerouteTimingCriticalNets();
   void cleanupDetourNets();
 
   // output
